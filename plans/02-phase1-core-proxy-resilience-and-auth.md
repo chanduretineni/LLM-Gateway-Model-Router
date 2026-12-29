@@ -75,17 +75,17 @@ uv run python -c "import importlib.util,sys; sys.exit(1 if importlib.util.find_s
 - `observability` / `loadtest` profile placeholders are **not** added yet (P3).
 
 **Todo**
-- [ ] `Dockerfile` (builder installs deps with `uv sync --frozen --no-dev`; runtime copies `.venv`; build arg `PRELOAD_EMBEDDING_MODEL=false`; `fastembed` model baked in later by P2-T04).
-- [ ] `docker-compose.yml` services:
+- [x] `Dockerfile` (builder installs deps with `uv sync --frozen --no-dev`; runtime copies `.venv`; build arg `PRELOAD_EMBEDDING_MODEL=false`; `fastembed` model baked in later by P2-T04).
+- [x] `docker-compose.yml` services:
   - `postgres:16-alpine` (healthcheck `pg_isready`, volume, db/user `llmgw`).
   - `redis:7-alpine` with `--appendonly yes` (healthcheck `redis-cli ping`).
   - `qdrant/qdrant:v1.21.0` (healthcheck via bash `/dev/tcp` or `GET /readyz` — *verify the image ships a usable tool; fall back to `depends_on: service_started` + client-side wait*).
   - `redpandadata/redpanda:v26.1.22` single node: `redpanda start --mode dev-container --smp 1 --memory 1G --overprovisioned --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092 --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092` (*verify flags with `--help`*), healthcheck `rpk cluster health`.
   - `redpanda-init` (same image, entrypoint script creating topics, `restart: "no"`).
   - Declared-but-not-yet-runnable: `migrate`, `gateway`, `telemetry-consumer`, `mock-a`, `mock-b`, `mock-c` (use `profiles: ["app"]` temporarily; P1-T07 removes the profile for those that exist).
-- [ ] `infra/redpanda/create-topics.sh` (`rpk topic create llm.usage.events -p 6 -r 1`, `llm.usage.dlq -p 3 -r 1`, retention configs per §6; idempotent).
-- [ ] `scripts/wait_for_stack.py` (`--services` list; polls TCP/HTTP with timeout; exit 1 on failure).
-- [ ] `Makefile`: `infra-up` (`docker compose up -d --wait postgres redis qdrant redpanda && docker compose run --rm redpanda-init`), `down`.
+- [x] `infra/redpanda/create-topics.sh` (`rpk topic create llm.usage.events -p 6 -r 1`, `llm.usage.dlq -p 3 -r 1`, retention configs per §6; idempotent).
+- [x] `scripts/wait_for_stack.py` (`--services` list; polls TCP/HTTP with timeout; exit 1 on failure).
+- [x] `Makefile`: `infra-up` (`docker compose up -d --wait postgres redis qdrant redpanda && docker compose run --rm redpanda-init`), `down`.
 
 **Verify**
 ```bash
@@ -95,11 +95,16 @@ docker compose exec redpanda rpk topic list          # shows llm.usage.events (6
 docker compose exec redis redis-cli ping             # PONG
 uv run python scripts/wait_for_stack.py --services postgres,redis,qdrant,redpanda
 ```
-**Status:** `[ ] pending`
+**Status:** `[x] done`
 **Handoff notes**
 - Provides: reachable infra on the default ports of Phase 1 conventions; host Kafka port **19092**.
 - Next tasks rely on: DB name/user `llmgw`, Redis AOF on, topic names/partitions per §6.
-- On completion (fill): _any flag corrections for Redpanda/Qdrant health checks:_ …
+- On completion:
+  - _Redpanda:_ the planned flags work unchanged (`redpanda start --mode dev-container --smp 1 --memory 1G --overprovisioned --kafka-addr … --advertise-kafka-addr …`; `--mode/--kafka-addr/--advertise-kafka-addr` confirmed via `rpk redpanda start --help`, the rest are Seastar pass-through). Healthcheck is `rpk cluster health | grep -E 'Healthy:.+true'` (plain `rpk cluster health` may exit 0 while unhealthy). `redpanda-init` runs `infra/redpanda/create-topics.sh` via `/bin/bash` (mounted, LF endings enforced by `.gitattributes` `*.sh text eol=lf`); it checks existence, creates with `retention.ms`, and always re-applies retention (7 d = 604800000, 30 d = 2592000000 ms).
+  - _Qdrant:_ image has `bash` but no `curl`/`wget`/`nc`; healthcheck uses bash `/dev/tcp` to `GET /readyz` (no `service_started` fallback needed).
+  - _Host-port overrides:_ `POSTGRES_HOST_PORT` (default 5432) and `REDIS_HOST_PORT` (default 6379) remap host ports in `docker-compose.yml` when another stack holds them; `scripts/wait_for_stack.py` reads the same vars. If overridden, also point `DATABASE_URL`/`REDIS_URL` (tests, Alembic) at the new ports. Qdrant 6333 and Kafka 19092 are fixed.
+  - _Dockerfile:_ `uv sync --frozen --no-dev --no-editable` (project installed into `.venv`; runtime copies only `/app/.venv`, user `app` uid 10001). `COPY` of `config/`, `migrations/`, `alembic.ini` must be added by P1-T03/P1-T07 when those exist. App service `command`s in compose (`llmgw.gateway.main:create_app --factory`, `llmgw.consumer.main`, `llmgw.mock_llm.app:app`, `alembic upgrade head`) are provisional until their tasks land.
+  - _Verification env:_ this machine has an unrelated stack on 5432/6379, so verification ran with `POSTGRES_HOST_PORT=5434 REDIS_HOST_PORT=6381`.
 
 ---
 

@@ -1,0 +1,190 @@
+name: llm-gateway-router
+
+x-app-image: &app-image
+  image: llm-gateway-router:dev
+  build:
+    context: .
+    dockerfile: Dockerfile
+    args:
+      PRELOAD_EMBEDDING_MODEL: "false"
+
+x-app-env: &app-env
+  ENVIRONMENT: development
+  LOG_LEVEL: INFO
+  DATABASE_URL: postgresql+asyncpg://llmgw:llmgw@postgres:5432/llmgw
+  REDIS_URL: redis://redis:6379/0
+  QDRANT_URL: http://qdrant:6333
+  KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+
+services:
+  # ---------------------------------------------------------------- infra
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: llmgw
+      POSTGRES_USER: llmgw
+      POSTGRES_PASSWORD: llmgw
+    ports:
+      - "${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U llmgw -d llmgw"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_HOST_PORT:-6379}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  qdrant:
+    image: qdrant/qdrant:v1.21.0
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrantdata:/qdrant/storage
+    # The image ships bash (no curl/wget): probe GET /readyz through /dev/tcp.
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf "GET /readyz HTTP/1.0\r\n\r\n" >&3 && head -n1 <&3 | grep -q " 200 "'
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redpanda:
+    image: redpandadata/redpanda:v26.1.22
+    command:
+      - redpanda
+      - start
+      - --mode
+      - dev-container
+      - --smp
+      - "1"
+      - --memory
+      - 1G
+      - --overprovisioned
+      - --kafka-addr
+      - internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr
+      - internal://redpanda:9092,external://localhost:19092
+    ports:
+      - "19092:19092"
+    volumes:
+      - redpandadata:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  redpanda-init:
+    image: redpandadata/redpanda:v26.1.22
+    entrypoint: ["/bin/bash", "/init/create-topics.sh"]
+    environment:
+      RPK_BROKERS: redpanda:9092
+    volumes:
+      - ./infra/redpanda/create-topics.sh:/init/create-topics.sh:ro
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    restart: "no"
+
+  # ------------------------------------------------- app (profile: app)
+  # Declared now; each becomes runnable in a later task (P1-T03/T05/T07/...).
+  migrate:
+    <<: *app-image
+    profiles: ["app"]
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      <<: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  gateway:
+    <<: *app-image
+    profiles: ["app"]
+    command:
+      - uvicorn
+      - llmgw.gateway.main:create_app
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    environment:
+      <<: *app-env
+      MOCK_A_URL: http://mock-a:9001/v1
+      MOCK_B_URL: http://mock-b:9002/v1
+      MOCK_C_URL: http://mock-c:9003/v1
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      redpanda-init:
+        condition: service_completed_successfully
+
+  telemetry-consumer:
+    <<: *app-image
+    profiles: ["app"]
+    command: ["python", "-m", "llmgw.consumer.main"]
+    environment:
+      <<: *app-env
+    ports:
+      - "9101:9101"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redpanda:
+        condition: service_healthy
+      redpanda-init:
+        condition: service_completed_successfully
+
+  mock-a:
+    <<: *app-image
+    profiles: ["app"]
+    command: ["uvicorn", "llmgw.mock_llm.app:app", "--host", "0.0.0.0", "--port", "9001"]
+    ports:
+      - "9001:9001"
+
+  mock-b:
+    <<: *app-image
+    profiles: ["app"]
+    command: ["uvicorn", "llmgw.mock_llm.app:app", "--host", "0.0.0.0", "--port", "9002"]
+    ports:
+      - "9002:9002"
+
+  mock-c:
+    <<: *app-image
+    profiles: ["app"]
+    command: ["uvicorn", "llmgw.mock_llm.app:app", "--host", "0.0.0.0", "--port", "9003"]
+    ports:
+      - "9003:9003"
+
+volumes:
+  pgdata:
+  redisdata:
+  qdrantdata:
+  redpandadata:
