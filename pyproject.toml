@@ -1,0 +1,71 @@
+[project]
+name = "llm-gateway-router"
+version = "0.1.0"
+description = "Production LLM Gateway & Model Router"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115.0,<1.0.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+    "httpx>=0.28.0",
+    "sqlalchemy[asyncio]>=2.0.0,<2.2.0",
+    "asyncpg>=0.30.0",
+    "alembic>=1.14.0",
+    "redis>=5.2.0",
+    "qdrant-client>=1.12.0,<2.0.0",
+    "fastembed>=0.4.0",
+    "aiokafka>=0.12.0",
+    "prometheus-client>=0.21.0",
+    "structlog>=24.4.0",
+    "orjson>=3.10.0",
+    "pyyaml>=6.0.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "respx>=0.22.0",
+    "asgi-lifespan>=2.1.0",
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
+    "types-pyyaml>=6.0.12",
+    "locust>=2.32.0",
+    "openai>=1.50.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/llmgw"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = [
+    "integration: Integration tests requiring external services",
+    "chaos: Chaos and fault injection tests",
+    "perf: Performance and latency tests",
+    "slow: Slow running tests",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = ["plans"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src/llmgw"]
