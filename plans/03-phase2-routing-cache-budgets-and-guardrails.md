@@ -102,9 +102,9 @@ uv run pytest tests/integration/test_chat_sync.py tests/integration/test_stream_
 - Histogram `gateway_route_complexity_score` recorded in the real path.
 
 **Todo**
-- [ ] `src/llmgw/gateway/routing/complexity.py` (`ComplexityScorer`, `ComplexityResult`), weights loader in `config.py`; extend `router.py` for `auto`.
-- [ ] `src/llmgw/gateway/resilience/breaker.py` add `peek(provider)`; `api/admin.py` add dry-run route + DTOs.
-- [ ] `tests/unit/test_complexity.py` (golden prompts: "What's 2+2?" → fast; 3 turns + fenced Python + "refactor and explain trade-offs" → frontier; tools present bumps; determinism: same input 1000× same score; boundary at threshold; per-tenant threshold change flips tier), `tests/unit/test_complexity_perf.py` (`@pytest.mark.perf`), `tests/integration/test_dry_run.py` (admin auth required; asserts Redis `DBSIZE` unchanged and mock stats unchanged).
+- [x] `src/llmgw/gateway/routing/complexity.py` (`ComplexityScorer`, `ComplexityResult`), weights loader in `config.py`; extend `router.py` for `auto`.
+- [x] `src/llmgw/gateway/resilience/breaker.py` add `peek(provider)`; `api/admin.py` add dry-run route + DTOs.
+- [x] `tests/unit/test_complexity.py` (golden prompts: "What's 2+2?" → fast; 3 turns + fenced Python + "refactor and explain trade-offs" → frontier; tools present bumps; determinism: same input 1000× same score; boundary at threshold; per-tenant threshold change flips tier), `tests/unit/test_complexity_perf.py` (`@pytest.mark.perf`), `tests/integration/test_dry_run.py` (admin auth required; asserts Redis `DBSIZE` unchanged and mock stats unchanged).
 
 **Verify**
 ```bash
@@ -112,11 +112,18 @@ uv run pytest tests/unit/test_complexity.py tests/unit/test_complexity_perf.py t
 curl -s localhost:8000/admin/v1/route/dry-run -H "Authorization: Bearer $ADMIN_API_KEY" -H 'content-type: application/json' \
   -d '{"tenant_id":"'$TENANT_ID'","request":{"model":"auto","messages":[{"role":"user","content":"Refactor this module step by step and compare trade-offs"}]}}'
 ```
-**Status:** `[ ] pending`
+**Status:** `[x] done`
 **Handoff notes**
 - Provides: `ComplexityScorer.score(request) -> ComplexityResult`; dry-run response schema (extended later by T03 `cache_eligibility`, T05 `estimated_max_cost_usd` + `budget_remaining_usd`, T06 `guardrail_preview`).
 - Next tasks rely on: dry-run is read-only — keep it that way (tested).
-- On completion (fill): _weights tuned during goldens:_ …
+- On completion (2026-12-30):
+  - _Weights tuned during goldens:_ **none** — all defaults are exactly the table above. The "3 turns + fenced Python + refactor/trade-offs" golden reaches frontier (score 41 = code 15 + keywords 16 + prompt tokens 10) because the snippet is a realistic ~25-line module (≥ 200 est. tokens → 10 pts); a tiny snippet would score 31 (< 40, fast), which is the intended behaviour of the default weights.
+  - **New:** `routing/complexity.py` (`ComplexityScorer(weights).score(request) -> ComplexityResult(score, features)`; features keys `prompt_tokens, code, json, conversation_depth, keywords, tools, max_tokens`, always all present, points before the 0–100 cap). Weights are the pydantic `config.ComplexityWeights` (frozen, `extra=forbid`), loaded by `config.load_complexity_weights(routing_yaml)` from the new `complexity:` block of `config/routing.default.yaml` (every number + the keyword list editable; missing keys keep defaults; test asserts the YAML equals the built-in defaults). Cost control: token estimate sums string lengths of *all* messages (no scan); keyword/code/JSON text features scan only the last 8 000 chars of system/developer/user text; one precompiled keyword alternation (distinct hits, word-boundary checked per hit); code = fenced blocks (unclosed counts), or ≥ 3 code-like lines ⇒ 1 block when there is no fence; JSON = `response_format.type ∈ {json_schema, json_object}` or "valid json"/"json schema" in the scanned text; requested max tokens = `max_completion_tokens or max_tokens` (before the tenant cap).
+  - **Router:** `Router(tiers, providers, catalog, scorer=None)` (`router.scorer` is public); `model="auto"` ignores `policy.default_model` and always scores: `score >= policy.auto_threshold` → `policy.frontier_tier`, else `fast_tier`, resolved by the normal tier rules; reason `auto:score=18<40->tier-fast` / `auto:score=48>=40->tier-frontier`; `RoutePlan.complexity: ComplexityResult | None` (only set for `auto`). `tests/unit/test_router.py` auto cases updated for the new reason strings. `main.py` builds the scorer from `routing.default.yaml`.
+  - **Metric:** `gateway_route_complexity_score` (Histogram, buckets 10..100) is observed in `ChatPipeline.route()` only when `plan.complexity` is set (i.e. real `auto` requests; dry-run never touches it).
+  - **Breaker:** `BreakerPort.peek(provider) -> str` (`CLOSED|OPEN|HALF_OPEN`) on `NoopBreaker`, `LocalBreaker` (no state creation, no lazy transition, no metrics) and `RedisBreaker` (single `HGET cb:{p:<provider>}:state state`; no Lua, no writes, no observer; Redis error ⇒ degrade to the local view). Stored state is returned as-is (an OPEN breaker whose cooldown elapsed still reads `OPEN` until the next real `acquire`). `tests/unit/fake_providers.FakeBreaker` got a `peek`.
+  - **Dry-run:** `POST /admin/v1/route/dry-run` (`api/admin.py`; DTOs `DryRunRequest/Response/Hop/Complexity` in `api/schemas.py`). Reads the tenant policy via `policy_store` (so it may be ≤ 15 s stale, like the real path) + the Postgres catalog, calls `Router.resolve` with the same token estimates as the real path, then `breaker.peek` per hop. Unknown tenant ⇒ `404 tenant_not_found`; routing errors (`model_not_found`, `context_length_exceeded`, `no_provider_available`) propagate with their normal status. For non-`auto` models the `complexity` block is computed for information only (the router does not score them). `input/output_usd_per_mtok` are JSON numbers (float of the catalog `Decimal`); `capability_ok` is `supports_tools` when the request has tools, else `true` (the router already drops incapable hops, so it is `true` for every returned hop today).
+  - **Notes for T03/T05/T06:** extend `DryRunResponse` (additive fields only); the dry-run handler already holds `plan`, `policy`, `chat`, `upstream` locals. Perf test disables GC while sampling to keep collector pauses out of the p95 (measured median ≈ 0.5 ms, p95 ≈ 1 ms on the 32 KB prompt at `PERF_SLACK=1`).
 
 ---
 

@@ -2,9 +2,9 @@
 
 Resolution rules (``request.model``), tried in this order:
 
-1. ``"auto"`` -> delegated to the complexity scorer (P2-T02). Until then it resolves the tenant's
-   ``default_model`` through the rules below; if ``default_model`` is itself ``"auto"`` it falls
-   back to ``policy.fast_tier`` (no recursion).
+1. ``"auto"`` -> the complexity scorer: ``score >= policy.auto_threshold`` selects
+   ``policy.frontier_tier``, otherwise ``policy.fast_tier``; that tier is then resolved by rule 2.
+   (``policy.default_model`` plays no part.)
 2. A tier name (``"tier-fast"``, ``"tier-frontier"`` or any custom tier) -> the tenant's
    ``tier_chains[tier]`` if set, else the global default chain from ``routing.default.yaml``.
    Chain entries are ``provider:model``; entries absent from (or disabled in) ``model_catalog``
@@ -30,7 +30,8 @@ Filters, applied strictly in this order after selection:
 6. The chain is truncated to ``MAX_HOPS`` (3).
 
 ``RoutePlan.reason`` is ``alias:<tier>``, ``model:<id>``, ``pinned:<provider>:<model>`` or
-``auto->`` + the reason of the resolved default. ``RoutePlan.policy_hash`` is §5's hash of
+``auto:score=<s><op><threshold>-><tier>`` (``op`` is ``>=`` or ``<``; ``RoutePlan.complexity``
+carries the score and per-feature points). ``RoutePlan.policy_hash`` is §5's hash of
 ``(effective_tier, pii_mode, cache_epoch)``; for a model id / pinned route the effective tier is
 the catalog tier of the first candidate.
 """
@@ -38,7 +39,7 @@ the catalog tier of the first candidate.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 from llmgw.gateway.api.schemas import ChatCompletionRequest
@@ -46,6 +47,7 @@ from llmgw.gateway.asgi.errors import GatewayHTTPError
 from llmgw.gateway.budget.pricing import ModelPrice
 from llmgw.gateway.providers.base import ProviderAdapter
 from llmgw.gateway.routing.catalog import CatalogSnapshot, CatalogStore
+from llmgw.gateway.routing.complexity import ComplexityResult, ComplexityScorer
 from llmgw.gateway.routing.policy import Candidate, RoutePlan, TenantPolicy, compute_policy_hash
 from llmgw.gateway.tenancy import TenantContext
 from llmgw.shared.logging import get_logger
@@ -70,6 +72,7 @@ class _Selection:
     tier: str
     candidates: list[Candidate]
     reason: str
+    complexity: ComplexityResult | None = None
 
 
 def _candidate(row: ModelPrice) -> Candidate:
@@ -93,10 +96,12 @@ class Router:
         tiers: Mapping[str, Sequence[str]],
         providers: ProviderView,
         catalog: CatalogStore,
+        scorer: ComplexityScorer | None = None,
     ) -> None:
         self._tiers = {tier: list(hops) for tier, hops in tiers.items()}
         self._providers = providers
         self._catalog = catalog
+        self.scorer = scorer or ComplexityScorer()
         # Default-chain position of each (provider, model): orders providers for a model id.
         self._priority: dict[tuple[str, str], int] = {}
         for hops in self._tiers.values():
@@ -116,7 +121,7 @@ class Router:
         policy = tenant.policy
         model = request.model
         self._check_allowed(model, policy)
-        selection = self._select(model, policy, await self._catalog.snapshot())
+        selection = self._select(request, policy, await self._catalog.snapshot())
 
         chain = [c for c in selection.candidates if c.provider in self._providers]
         if request.tools:
@@ -143,6 +148,7 @@ class Router:
             chain=tuple(fitting[:MAX_HOPS]),
             reason=selection.reason,
             policy_hash=compute_policy_hash(selection.tier, policy.pii_mode, policy.cache_epoch),
+            complexity=selection.complexity,
         )
 
     async def visible_models(self, tenant: TenantContext) -> list[tuple[str, str]]:
@@ -169,14 +175,20 @@ class Router:
         overrides: Mapping[str, Any] = policy.tier_chains
         return {**self._tiers, **{tier: list(hops) for tier, hops in overrides.items()}}
 
-    def _select(self, model: str, policy: TenantPolicy, snap: CatalogSnapshot) -> _Selection:
-        if model == AUTO_ALIAS:
-            target = (
-                policy.fast_tier if policy.default_model == AUTO_ALIAS else policy.default_model
-            )
-            inner = self._select(target, policy, snap)
-            return replace(inner, reason=f"auto->{inner.reason}")
+    def _select(
+        self, request: ChatCompletionRequest, policy: TenantPolicy, snap: CatalogSnapshot
+    ) -> _Selection:
+        if request.model == AUTO_ALIAS:
+            result = self.scorer.score(request)
+            frontier = result.score >= policy.auto_threshold
+            tier = policy.frontier_tier if frontier else policy.fast_tier
+            inner = self._select_named(tier, policy, snap)
+            op = ">=" if frontier else "<"
+            reason = f"auto:score={result.score}{op}{policy.auto_threshold}->{tier}"
+            return _Selection(inner.tier, inner.candidates, reason, result)
+        return self._select_named(request.model, policy, snap)
 
+    def _select_named(self, model: str, policy: TenantPolicy, snap: CatalogSnapshot) -> _Selection:
         chains = self._chains_for(policy)
         if model in chains:
             rows = [snap.get(*hop) for hop in map(_parse_hop, chains[model]) if hop is not None]

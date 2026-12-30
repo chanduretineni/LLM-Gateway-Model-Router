@@ -57,6 +57,10 @@ class BreakerPort(Protocol):
 
     async def record(self, provider: str, ok: bool, was_probe: bool) -> None: ...
 
+    async def peek(self, provider: str) -> str:
+        """Current state name (``CLOSED``/``OPEN``/``HALF_OPEN``); strictly read-only."""
+        ...
+
 
 class NoopBreaker:
     """Always allows, records nothing."""
@@ -66,6 +70,9 @@ class NoopBreaker:
 
     async def record(self, provider: str, ok: bool, was_probe: bool) -> None:
         return None
+
+    async def peek(self, provider: str) -> str:
+        return "CLOSED"
 
 
 NOOP_BREAKER = NoopBreaker()

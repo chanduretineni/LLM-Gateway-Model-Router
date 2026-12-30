@@ -218,6 +218,11 @@ class LocalBreaker:
             st.state, st.opened_at_ms = OPEN, now
         self._observer.observe(provider, st.state)
 
+    async def peek(self, provider: str) -> str:
+        """State name without side effects (no lazy transition, metric or state creation)."""
+        st = self._states.get(provider)
+        return st.state if st is not None else CLOSED
+
     def snapshot(self, provider: str) -> BreakerSnapshot:
         cfg, st = self._registry.config(provider), self._state(provider)
         return BreakerSnapshot(
@@ -298,6 +303,17 @@ class RedisBreaker:
             await self._fallback.record(provider, ok, was_probe)
             return
         self._observer.observe(provider, _text(state))
+
+    async def peek(self, provider: str) -> str:
+        """Read-only ``HGET`` of the shared state (no Lua, no writes, no metrics)."""
+        if not self._redis_usable():
+            return await self._fallback.peek(provider)
+        try:
+            raw = await self._redis.hget(state_key(provider), "state")
+        except _REDIS_ERRORS as exc:
+            self._degrade("peek", provider, exc)
+            return await self._fallback.peek(provider)
+        return _text(raw) if raw is not None else CLOSED
 
     async def snapshot(self) -> list[BreakerSnapshot]:
         """Per-provider state for ``GET /admin/v1/breakers`` (local view if Redis is failing)."""

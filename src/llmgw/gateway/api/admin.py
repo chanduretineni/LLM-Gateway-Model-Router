@@ -11,14 +11,22 @@ from sqlalchemy.exc import IntegrityError
 from llmgw.gateway.api.schemas import (
     ApiKeyCreate,
     ApiKeyCreated,
+    ChatCompletionRequest,
+    DryRunComplexity,
+    DryRunHop,
+    DryRunRequest,
+    DryRunResponse,
     PolicyUpdate,
     TenantCreate,
     TenantOut,
 )
 from llmgw.gateway.asgi.errors import GatewayHTTPError
 from llmgw.gateway.auth_keys import generate_key, hash_key
+from llmgw.gateway.pipeline import ChatPipeline, build_upstream_request
 from llmgw.gateway.routing.policy import TenantPolicy
+from llmgw.gateway.tenancy import PolicyNotFoundError, TenantContext
 from llmgw.shared.db.repositories import ApiKeyRepo, PolicyRepo, TenantRepo
+from llmgw.shared.tokens import estimate_prompt_tokens
 
 router = APIRouter(prefix="/admin/v1")
 
@@ -72,6 +80,52 @@ async def update_policy(tenant_id: uuid.UUID, body: PolicyUpdate, request: Reque
         snapshot = TenantPolicy.model_validate(row)
     request.app.state.policy_store.invalidate(tenant_id)
     return snapshot
+
+
+@router.post("/route/dry-run")
+async def route_dry_run(body: DryRunRequest, request: Request) -> DryRunResponse:
+    """Explain a routing decision without side effects.
+
+    Reads only the tenant policy and model catalog (Postgres) and the breaker state (``peek``);
+    no cache, budget, upstream call, Redis write or usage event.
+    """
+    state = request.app.state
+    try:
+        policy = await state.policy_store.get(body.tenant_id)
+    except PolicyNotFoundError:
+        raise _tenant_not_found(body.tenant_id) from None
+    chat: ChatCompletionRequest = body.request
+    pipeline: ChatPipeline = state.pipeline
+    upstream = build_upstream_request(chat, policy.max_output_tokens_cap)
+    plan = await pipeline.router.resolve(
+        TenantContext(body.tenant_id, "dry-run", policy),
+        chat,
+        est_prompt_tokens=estimate_prompt_tokens(upstream.messages),
+        max_tokens=upstream.max_tokens or 0,
+    )
+    # Non-auto models are not scored by the router; report the score for information only.
+    scored = plan.complexity or pipeline.router.scorer.score(chat)
+    chain = [
+        DryRunHop(
+            provider=c.provider,
+            model=c.model,
+            breaker_state=await state.breaker.peek(c.provider),
+            input_usd_per_mtok=float(c.in_rate),
+            output_usd_per_mtok=float(c.out_rate),
+            capability_ok=not chat.tools or state.registry.get(c.provider).supports_tools,
+        )
+        for c in plan.chain
+    ]
+    return DryRunResponse(
+        requested_model=chat.model,
+        effective_tier=plan.effective_tier,
+        routing_reason=plan.reason,
+        complexity=DryRunComplexity(
+            score=scored.score, threshold=policy.auto_threshold, features=scored.features
+        ),
+        chain=chain,
+        policy_hash=plan.policy_hash,
+    )
 
 
 @router.get("/breakers")

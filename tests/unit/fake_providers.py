@@ -138,6 +138,9 @@ class FakeBreaker:
     async def record(self, provider: str, ok: bool, was_probe: bool) -> None:
         self.recorded.append((provider, ok, was_probe))
 
+    async def peek(self, provider: str) -> str:
+        return "CLOSED"
+
 
 def chain(*providers: str, model: str = "m") -> list[Candidate]:
     return [Candidate(p, model, Decimal(0), Decimal(0), 8192) for p in providers]

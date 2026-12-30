@@ -8,3 +8,44 @@ tiers:
     - mock-a:mock-frontier
     - mock-b:mock-frontier
     - mock-c:mock-frontier
+
+# Complexity scorer for `model: "auto"` (P2-T02). score = min(100, sum of feature points);
+# score >= tenant `auto_threshold` -> `frontier_tier`, else `fast_tier`. Every number is editable.
+complexity:
+  # Estimated prompt tokens (len(chars)/4): first band with `below` > tokens wins; null = catch-all.
+  prompt_tokens:
+    - {below: 200, points: 0}
+    - {below: 1000, points: 10}
+    - {below: 4000, points: 20}
+    - {below: null, points: 30}
+  # Fenced code blocks (or >= 3 code-like lines): first block, then each extra, capped.
+  code: {first_block: 15, extra_block: 5, cap: 25}
+  # response_format json_schema/json_object, or "valid JSON" / "JSON schema" in the prompt.
+  json_constraint: 15
+  # Non-system turns; the highest satisfied band wins.
+  conversation_depth:
+    - {over: 6, points: 10}
+    - {over: 12, points: 15}
+  # Distinct reasoning keywords found in the scanned text.
+  keywords:
+    points_each: 8
+    cap: 24
+    words:
+      - step by step
+      - prove
+      - derive
+      - analyze
+      - trade-offs
+      - optimize
+      - refactor
+      - debug
+      - architecture
+      - compare and contrast
+      - plan
+      - why
+  # `tools` present; `many_extra` is added when there are more than `many_over` tools.
+  tools: {present: 15, many_over: 3, many_extra: 5}
+  # Requested max_tokens (max_completion_tokens or max_tokens); the highest satisfied band wins.
+  max_tokens:
+    - {at_least: 1000, points: 5}
+    - {at_least: 4000, points: 10}

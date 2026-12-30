@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -142,3 +142,90 @@ def load_routing_yaml(
 ) -> dict[str, Any]:
     """Load the default tier -> fallback chain routing from routing.default.yaml."""
     return load_yaml_with_env(Path(config_dir) / "routing.default.yaml", env)
+
+
+class _Frozen(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class PromptTokenBand(_Frozen):
+    """First band whose ``below`` exceeds the estimated prompt tokens wins (null = catch-all)."""
+
+    below: int | None
+    points: int
+
+
+class DepthBand(_Frozen):
+    """Applies when the non-system turn count is ``> over``; the highest satisfied band wins."""
+
+    over: int
+    points: int
+
+
+class MaxTokensBand(_Frozen):
+    """Applies when requested ``max_tokens >= at_least``; the highest satisfied band wins."""
+
+    at_least: int
+    points: int
+
+
+class CodeWeights(_Frozen):
+    first_block: int = 15
+    extra_block: int = 5
+    cap: int = 25
+
+
+class KeywordWeights(_Frozen):
+    points_each: int = 8
+    cap: int = 24
+    words: tuple[str, ...] = (
+        "step by step",
+        "prove",
+        "derive",
+        "analyze",
+        "trade-offs",
+        "optimize",
+        "refactor",
+        "debug",
+        "architecture",
+        "compare and contrast",
+        "plan",
+        "why",
+    )
+
+
+class ToolWeights(_Frozen):
+    present: int = 15
+    many_over: int = 3
+    many_extra: int = 5
+
+
+class ComplexityWeights(_Frozen):
+    """Feature weights of the ``model: "auto"`` complexity scorer (``complexity:`` YAML block)."""
+
+    prompt_tokens: tuple[PromptTokenBand, ...] = (
+        PromptTokenBand(below=200, points=0),
+        PromptTokenBand(below=1000, points=10),
+        PromptTokenBand(below=4000, points=20),
+        PromptTokenBand(below=None, points=30),
+    )
+    code: CodeWeights = CodeWeights()
+    json_constraint: int = 15
+    conversation_depth: tuple[DepthBand, ...] = (
+        DepthBand(over=6, points=10),
+        DepthBand(over=12, points=15),
+    )
+    keywords: KeywordWeights = KeywordWeights()
+    tools: ToolWeights = ToolWeights()
+    max_tokens: tuple[MaxTokensBand, ...] = (
+        MaxTokensBand(at_least=1000, points=5),
+        MaxTokensBand(at_least=4000, points=10),
+    )
+
+
+def load_complexity_weights(routing: Mapping[str, Any] | None = None) -> ComplexityWeights:
+    """``ComplexityWeights`` from the ``complexity:`` block of ``routing.default.yaml``.
+
+    Missing keys keep their defaults; unknown keys are a configuration error.
+    """
+    return ComplexityWeights.model_validate((routing or {}).get("complexity") or {})

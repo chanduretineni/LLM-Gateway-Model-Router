@@ -142,6 +142,40 @@ class ChatCompletionRequest(BaseModel):
         return self.stream_options is not None and self.stream_options.include_usage
 
 
+# ------------------------------------------------------------------ route dry-run (P2-T02)
+
+
+class DryRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: uuid.UUID
+    request: ChatCompletionRequest
+
+
+class DryRunComplexity(BaseModel):
+    score: int
+    threshold: int
+    features: dict[str, int]
+
+
+class DryRunHop(BaseModel):
+    provider: str
+    model: str
+    breaker_state: str
+    input_usd_per_mtok: float
+    output_usd_per_mtok: float
+    capability_ok: bool
+
+
+class DryRunResponse(BaseModel):
+    requested_model: str
+    effective_tier: str
+    routing_reason: str
+    complexity: DryRunComplexity
+    chain: list[DryRunHop]
+    policy_hash: str
+
+
 class Usage(BaseModel):
     prompt_tokens: int
     completion_tokens: int

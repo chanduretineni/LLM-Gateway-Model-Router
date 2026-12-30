@@ -31,6 +31,7 @@ from llmgw.gateway.api.sse import (
 )
 from llmgw.gateway.asgi.errors import GatewayHTTPError
 from llmgw.gateway.budget.pricing import PricingCatalog, UnknownModelError
+from llmgw.gateway.metrics import ROUTE_COMPLEXITY_SCORE
 from llmgw.gateway.providers.base import UpstreamRequest, UpstreamResult
 from llmgw.gateway.providers.base import Usage as UpstreamUsage
 from llmgw.gateway.providers.errors import ProviderError
@@ -138,6 +139,8 @@ class ChatPipeline:
             est_prompt_tokens=estimate_prompt_tokens(ctx.upstream.messages),
             max_tokens=ctx.upstream.max_tokens or 0,
         )
+        if ctx.plan.complexity is not None:
+            ROUTE_COMPLEXITY_SCORE.observe(ctx.plan.complexity.score)
 
     async def cache_lookup(self, ctx: ChatContext) -> SyncReply | None:
         """Exact + semantic cache (P2-T03/T04). Always a miss in Phase 1."""

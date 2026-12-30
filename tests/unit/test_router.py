@@ -128,8 +128,13 @@ async def error_of(coro: Any) -> tuple[int, str]:
         ),
         ("tiny", "tier-fast", "model:tiny", ["mock-a:tiny"]),  # concrete id, single host
         ("mock-b:mock-fast", "tier-fast", "pinned:mock-b:mock-fast", ["mock-b:mock-fast"]),
-        # auto: default_model is "auto" -> fast tier (no recursion)
-        ("auto", "tier-fast", "auto->alias:tier-fast", ["mock-a:mock-fast", "mock-b:mock-fast"]),
+        # auto: "hi" scores 0 < 40 -> fast tier
+        (
+            "auto",
+            "tier-fast",
+            "auto:score=0<40->tier-fast",
+            ["mock-a:mock-fast", "mock-b:mock-fast"],
+        ),
     ],
 )
 async def test_resolution_rules(model: str, tier: str, reason: str, expected: list[str]) -> None:
@@ -146,11 +151,14 @@ async def test_candidate_carries_catalog_pricing_and_context() -> None:
     )
 
 
-async def test_auto_uses_policy_default_model() -> None:
-    plan = await route(make_router(), "auto", ctx=tenant(default_model="tier-frontier"))
-    assert plan.reason == "auto->alias:tier-frontier" and plan.effective_tier == "tier-frontier"
-    plan = await route(make_router(), "auto", ctx=tenant(default_model="mock-fast"))
-    assert plan.reason == "auto->model:mock-fast"
+async def test_auto_uses_scorer_and_tenant_tiers() -> None:
+    plan = await route(make_router(), "auto", ctx=tenant(auto_threshold=0))
+    assert (
+        plan.reason == "auto:score=0>=0->tier-frontier" and plan.effective_tier == "tier-frontier"
+    )
+    assert plan.complexity is not None and plan.complexity.score == 0
+    ctx = tenant(auto_threshold=0, frontier_tier="mock-fast")  # any resolvable tier/model works
+    assert (await route(make_router(), "auto", ctx=ctx)).reason == "auto:score=0>=0->mock-fast"
 
 
 async def test_model_id_is_provider_failover_only() -> None:

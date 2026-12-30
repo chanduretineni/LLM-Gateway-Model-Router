@@ -10,9 +10,12 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, field_validator
+
+if TYPE_CHECKING:
+    from llmgw.gateway.routing.complexity import ComplexityResult
 
 # Bump to invalidate every cache entry after a change to the cached-entry layout (§5).
 CACHE_SCHEMA_VERSION = 1
@@ -70,12 +73,16 @@ class Candidate:
 
 @dataclass(frozen=True, slots=True)
 class RoutePlan:
-    """Routing decision: tier, ordered candidates (<= 3 hops), reason, cache-key policy hash."""
+    """Routing decision: tier, ordered candidates (<= 3 hops), reason, cache-key policy hash.
+
+    ``complexity`` is set only when the complexity scorer ran (``model="auto"``).
+    """
 
     effective_tier: str
     chain: tuple[Candidate, ...]
     reason: str
     policy_hash: str
+    complexity: ComplexityResult | None = None
 
 
 def compute_policy_hash(tier: str, pii_mode: str, cache_epoch: int) -> str:

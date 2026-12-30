@@ -12,7 +12,13 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp
 
-from llmgw.config import Settings, load_providers_yaml, load_routing_yaml, settings_env
+from llmgw.config import (
+    Settings,
+    load_complexity_weights,
+    load_providers_yaml,
+    load_routing_yaml,
+    settings_env,
+)
 from llmgw.gateway.api import admin, chat, health, models
 from llmgw.gateway.asgi import build_asgi_stack
 from llmgw.gateway.asgi.auth import Authenticator
@@ -24,6 +30,7 @@ from llmgw.gateway.providers.registry import build_registry, settings_secret_get
 from llmgw.gateway.resilience.breaker import BreakerRegistry, RedisBreaker
 from llmgw.gateway.resilience.failover import FailoverOrchestrator
 from llmgw.gateway.routing.catalog import CatalogStore
+from llmgw.gateway.routing.complexity import ComplexityScorer
 from llmgw.gateway.routing.router import Router
 from llmgw.gateway.tasks import BackgroundTasks
 from llmgw.gateway.tenancy import PolicyStore, db_policy_loader
@@ -58,7 +65,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         get_secret=settings_secret_getter(settings),
     )
     app.state.registry = registry
-    tiers = load_routing_yaml(settings.config_dir, env).get("tiers") or {}
+    routing = load_routing_yaml(settings.config_dir, env)
+    tiers = routing.get("tiers") or {}
+    scorer = ComplexityScorer(load_complexity_weights(routing))
     tasks = BackgroundTasks()
     app.state.tasks = tasks
     breaker = RedisBreaker(
@@ -66,7 +75,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.breaker = breaker
     app.state.pipeline = ChatPipeline(
-        router=Router(tiers, registry, CatalogStore(db_price_loader(app.state.session_factory))),
+        router=Router(
+            tiers, registry, CatalogStore(db_price_loader(app.state.session_factory)), scorer
+        ),
         orchestrator=FailoverOrchestrator(registry),
         pricing=PricingCatalog(db_price_loader(app.state.session_factory)),
         tasks=tasks,

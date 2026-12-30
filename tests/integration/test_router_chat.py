@@ -58,7 +58,7 @@ async def test_pinned_model_and_auto_default(gateway: Gateway) -> None:
     assert pinned.headers["x-gateway-provider"] == "mock-c"
     assert pinned.headers["x-gateway-model"] == "mock-frontier"
 
-    auto = await gateway.chat(key, "auto")  # default_model "auto" -> fast tier until P2-T02
+    auto = await gateway.chat(key, "auto")  # trivial prompt scores 0 < 40 -> fast tier
     assert auto.status_code == 200, auto.text
     assert auto.headers["x-gateway-model"] == "mock-fast"
 
