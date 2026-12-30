@@ -1,0 +1,21 @@
+# model_catalog seed (upserted by (provider, model) via `make seed` / llmgw.shared.db.seed).
+# Prices are USD per 1M tokens, quoted strings so they are parsed as exact Decimals.
+#
+# Real-model prices are deliberately NOT filled in: look up the provider's current
+# price list, replace every "VERIFY" value, and only then uncomment the entry.
+# An uncommented entry that still contains "VERIFY" fails loudly at seed time.
+
+models:
+  # ---- mock providers (free; prices are fixed project conventions) ----
+  - {provider: mock-a, model: mock-fast, tier: tier-fast, input_usd_per_mtok: "0.10", output_usd_per_mtok: "0.40"}
+  - {provider: mock-b, model: mock-fast, tier: tier-fast, input_usd_per_mtok: "0.10", output_usd_per_mtok: "0.40"}
+  - {provider: mock-c, model: mock-fast, tier: tier-fast, input_usd_per_mtok: "0.10", output_usd_per_mtok: "0.40"}
+  - {provider: mock-a, model: mock-frontier, tier: tier-frontier, input_usd_per_mtok: "5.00", output_usd_per_mtok: "15.00"}
+  - {provider: mock-b, model: mock-frontier, tier: tier-frontier, input_usd_per_mtok: "5.00", output_usd_per_mtok: "15.00"}
+  - {provider: mock-c, model: mock-frontier, tier: tier-frontier, input_usd_per_mtok: "5.00", output_usd_per_mtok: "15.00"}
+
+  # ---- real models: VERIFY PRICE before enabling (never guess) ----
+  # - {provider: openai, model: <model-id>, tier: tier-fast, input_usd_per_mtok: "VERIFY", output_usd_per_mtok: "VERIFY", context_window: 0}  # VERIFY PRICE
+  # - {provider: anthropic, model: <model-id>, tier: tier-frontier, input_usd_per_mtok: "VERIFY", output_usd_per_mtok: "VERIFY", context_window: 0}  # VERIFY PRICE
+  # - {provider: gemini, model: <model-id>, tier: tier-fast, input_usd_per_mtok: "VERIFY", output_usd_per_mtok: "VERIFY", context_window: 0}  # VERIFY PRICE
+  # - {provider: ollama, model: <model-id>, tier: tier-fast, input_usd_per_mtok: "0.00", output_usd_per_mtok: "0.00", context_window: 0}  # VERIFY PRICE (local; confirm model + context window)

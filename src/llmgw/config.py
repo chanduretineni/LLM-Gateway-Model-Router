@@ -43,6 +43,8 @@ class Settings(BaseSettings):
         default="postgresql+asyncpg://llmgw:llmgw@localhost:5432/llmgw",
         description="PostgreSQL async connection URL",
     )
+    db_pool_size: int = Field(default=10, description="SQLAlchemy connection pool size")
+    db_max_overflow: int = Field(default=10, description="SQLAlchemy pool max overflow")
     redis_url: str = Field(
         default="redis://localhost:6379/0",
         description="Redis connection URL",

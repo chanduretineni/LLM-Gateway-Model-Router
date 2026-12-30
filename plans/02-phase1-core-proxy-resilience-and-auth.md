@@ -117,11 +117,12 @@ uv run python scripts/wait_for_stack.py --services postgres,redis,qdrant,redpand
 - DB constraints enforced (`UNIQUE(request_id)`, CHECKs, FKs).
 
 **Todo**
-- [ ] `src/llmgw/shared/db/base.py` (`DeclarativeBase`), `models.py` (`Tenant`, `ApiKey`, `TenantPolicy`, `ModelCatalog`, `UsageEvent`, `UsageRollupDaily` using `Mapped[]`), `session.py` (`create_engine(url)`, `async_sessionmaker`, pool sizes from settings).
-- [ ] `alembic.ini`, `migrations/env.py` (async engine, `target_metadata`), `migrations/versions/0001_initial.py` (hand-written to match §3 exactly, including partial indexes + BRIN).
-- [ ] `config/pricing.seed.yaml`; `src/llmgw/shared/db/seed.py` (`seed_catalog(session)` upsert by `(provider, model)`).
-- [ ] `src/llmgw/gateway/budget/pricing.py` (`PricingCatalog`, `ModelPrice` dataclass).
-- [ ] `tests/unit/test_pricing.py` (rounding edge cases: 1 token at \$0.15/Mtok → 1 micro; large counts; zero), `tests/integration/test_schema.py` (constraints: duplicate request_id raises `IntegrityError`; FK violation; CHECK on `pii_mode`).
+- [x] `src/llmgw/shared/db/base.py` (`DeclarativeBase`), `models.py` (`Tenant`, `ApiKey`, `TenantPolicy`, `ModelCatalog`, `UsageEvent`, `UsageRollupDaily` using `Mapped[]`), `session.py` (`create_engine(url)`, `async_sessionmaker`, pool sizes from settings).
+- [x] `alembic.ini`, `migrations/env.py` (async engine, `target_metadata`), `migrations/versions/0001_initial.py` (hand-written to match §3 exactly, including partial indexes + BRIN).
+- [x] `config/pricing.seed.yaml`; `src/llmgw/shared/db/seed.py` (`seed_catalog(session)` upsert by `(provider, model)`).
+- [x] `src/llmgw/gateway/budget/pricing.py` (`PricingCatalog`, `ModelPrice` dataclass).
+- [x] `tests/unit/test_pricing.py` (rounding edge cases: 1 token at \$0.15/Mtok → 1 micro; large counts; zero), `tests/integration/test_schema.py` (constraints: duplicate request_id raises `IntegrityError`; FK violation; CHECK on `pii_mode`).
+- [x] `tests/conftest.py` (`test_database_url` session fixture creates/reuses `llmgw_test` and migrates it; `db_session` rollback-per-test fixture).
 
 **Verify**
 ```bash
@@ -129,11 +130,17 @@ make infra-up
 uv run alembic upgrade head && uv run alembic downgrade base && uv run alembic upgrade head
 uv run pytest tests/unit/test_pricing.py tests/integration/test_schema.py -q
 ```
-**Status:** `[ ] pending`
+**Status:** `[x] done`
 **Handoff notes**
 - Provides: ORM models, `PricingCatalog`, seeded catalog; `usage_events` is **write-only for the consumer** (nothing else inserts).
 - Next tasks rely on: column names exactly as §3 (consumer in P3-T02 and usage API in P3-T04).
-- On completion (fill): _migration revision id; any column deviations:_ …
+- On completion:
+  - _Migration revision id:_ `0001` (file `migrations/versions/0001_initial.py`, `down_revision = None`). `alembic upgrade head` → `downgrade base` → `upgrade head` verified; `alembic check` reports no model/migration drift.
+  - _Column deviations:_ none in names/types/defaults/FKs/UNIQUEs/partial indexes/BRIN. Only addition: CHECK constraints are **explicitly named** (`ck_tenants_status`, `ck_tenant_policies_{auto_threshold,semantic_threshold,daily_budget,monthly_budget,pii_mode,injection_action}`, `ck_usage_events_cache_status`) instead of Postgres auto-names. `uq_usage_events_request_id` is named per §3. `downgrade` drops all tables but leaves the `pgcrypto` extension installed.
+  - _Driver/DB notes:_ async-only (`postgresql+asyncpg`). `env.py` reads `Settings().database_url` (env > `.env` > default) unless `sqlalchemy.url` is set programmatically, so `DATABASE_URL` overrides (port 5434, `llmgw_test`) work with no hardcoded port. Tests run Alembic in a subprocess with `DATABASE_URL` pointed at `llmgw_test` (derived from `DATABASE_URL` by swapping the DB name; created via the `postgres` DB on the same server). `UsageEvent`/`TenantPolicy` etc. rely on server defaults (`gen_random_uuid()`, `now()`).
+  - _Settings:_ added `DB_POOL_SIZE` (10) and `DB_MAX_OVERFLOW` (10) to `Settings` and `.env.example`. `create_engine(url, settings=None)` and `create_session_factory(engine)` live in `shared/db/session.py`.
+  - _Pricing:_ `PricingCatalog(loader, ttl_s=15.0, clock=time.monotonic)` with `async get()` / `async cost_micro(provider, model, prompt_tokens, completion_tokens)` (delegates to `shared.money.cost_micro`); `db_price_loader(session_factory)` builds the DB loader; unknown model → `UnknownModelError`. Seed (`seed_catalog(session, path=None)`, also `python -m llmgw.shared.db.seed` / `make seed`) covers `mock-a/b/c` × `mock-fast` (0.10/0.40) and `mock-frontier` (5.00/15.00); real-model entries are commented out with `"VERIFY"` placeholder prices (`# VERIFY PRICE`) which fail loudly if uncommented unedited. The seed is **not** auto-run by the migration; call `make seed`.
+  - _Dockerfile:_ runtime stage now copies `config/`, `migrations/`, `alembic.ini` (untested build; no image build was run in this task).
 
 ---
 
