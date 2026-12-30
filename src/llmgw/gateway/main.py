@@ -23,7 +23,8 @@ from llmgw.gateway.pipeline import ChatPipeline
 from llmgw.gateway.providers.registry import build_registry, settings_secret_getter
 from llmgw.gateway.resilience.breaker import BreakerRegistry, RedisBreaker
 from llmgw.gateway.resilience.failover import FailoverOrchestrator
-from llmgw.gateway.routing.aliases import ChainResolver
+from llmgw.gateway.routing.catalog import CatalogStore
+from llmgw.gateway.routing.router import Router
 from llmgw.gateway.tasks import BackgroundTasks
 from llmgw.gateway.tenancy import PolicyStore, db_policy_loader
 from llmgw.shared.db.session import create_engine, create_session_factory
@@ -65,7 +66,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.breaker = breaker
     app.state.pipeline = ChatPipeline(
-        resolver=ChainResolver(tiers, registry),
+        router=Router(tiers, registry, CatalogStore(db_price_loader(app.state.session_factory))),
         orchestrator=FailoverOrchestrator(registry),
         pricing=PricingCatalog(db_price_loader(app.state.session_factory)),
         tasks=tasks,

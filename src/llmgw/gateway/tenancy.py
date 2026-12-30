@@ -6,52 +6,14 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Any
 
-from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from llmgw.gateway.routing.policy import TenantPolicy
 from llmgw.shared.db.repositories import PolicyRepo
 from llmgw.shared.logging import get_logger
 
 logger = get_logger(__name__)
-
-
-class PolicySnapshot(BaseModel):
-    """Immutable view of a ``tenant_policies`` row (§3)."""
-
-    model_config = ConfigDict(from_attributes=True, frozen=True)
-
-    tenant_id: uuid.UUID
-    default_model: str
-    auto_threshold: int
-    fast_tier: str
-    frontier_tier: str
-    tier_chains: dict[str, Any]
-    allowed_models: list[str]
-    request_deadline_ms: int
-    cache_enabled: bool
-    semantic_cache_enabled: bool
-    semantic_threshold: float
-    semantic_bypass_tiers: list[str]
-    cache_ttl_s: int
-    cache_epoch: int
-    daily_budget_micro_usd: int | None
-    monthly_budget_micro_usd: int | None
-    rpm_limit: int | None
-    max_output_tokens_cap: int
-    budget_fail_open: bool
-    pii_mode: str
-    injection_action: str
-    injection_block_threshold: float
-    updated_at: datetime
-
-    @field_validator("semantic_threshold", "injection_block_threshold", mode="after")
-    @classmethod
-    def _undo_float4_noise(cls, v: float) -> float:
-        # Postgres REAL (float4) round-trips as 0.9399999976...; these are thresholds, not money.
-        return round(v, 6)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,10 +22,10 @@ class TenantContext:
 
     id: uuid.UUID
     slug: str
-    policy: PolicySnapshot
+    policy: TenantPolicy
 
 
-PolicyLoader = Callable[[uuid.UUID], Awaitable[PolicySnapshot | None]]
+PolicyLoader = Callable[[uuid.UUID], Awaitable[TenantPolicy | None]]
 
 
 class PolicyNotFoundError(LookupError):
@@ -83,9 +45,9 @@ class PolicyStore:
         self._loader = loader
         self._ttl_s = ttl_s
         self._clock = clock
-        self._entries: dict[uuid.UUID, tuple[float, PolicySnapshot]] = {}
+        self._entries: dict[uuid.UUID, tuple[float, TenantPolicy]] = {}
 
-    async def get(self, tenant_id: uuid.UUID) -> PolicySnapshot:
+    async def get(self, tenant_id: uuid.UUID) -> TenantPolicy:
         entry = self._entries.get(tenant_id)
         now = self._clock()
         if entry is not None and now < entry[0]:
@@ -112,9 +74,9 @@ def db_policy_loader(
 ) -> PolicyLoader:
     """Build a ``PolicyLoader`` backed by Postgres; the factory is resolved per call."""
 
-    async def load(tenant_id: uuid.UUID) -> PolicySnapshot | None:
+    async def load(tenant_id: uuid.UUID) -> TenantPolicy | None:
         async with get_session_factory()() as session:
             row = await PolicyRepo(session).get(tenant_id)
-            return PolicySnapshot.model_validate(row) if row is not None else None
+            return TenantPolicy.model_validate(row) if row is not None else None
 
     return load

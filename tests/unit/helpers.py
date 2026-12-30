@@ -7,7 +7,8 @@ from datetime import UTC, datetime
 
 from llmgw.gateway.asgi.auth import Authenticator
 from llmgw.gateway.auth_keys import hash_key
-from llmgw.gateway.tenancy import PolicySnapshot, PolicyStore
+from llmgw.gateway.routing.policy import TenantPolicy
+from llmgw.gateway.tenancy import PolicyStore
 from llmgw.shared.db.repositories import ApiKeyRecord
 
 PEPPER = "unit-test-pepper-0123456789abcdef0123456789"
@@ -16,8 +17,8 @@ KEY_ID = "abcdef012345"
 VALID_KEY = f"llmgw_{KEY_ID}_S3cretS3cretS3cretS3cretS3cretS3cret"
 
 
-def make_policy(tenant_id: uuid.UUID) -> PolicySnapshot:
-    return PolicySnapshot(
+def make_policy(tenant_id: uuid.UUID) -> TenantPolicy:
+    return TenantPolicy(
         tenant_id=tenant_id,
         default_model="auto",
         auto_threshold=40,
@@ -88,7 +89,7 @@ class FakeKeyStore:
 
 
 def make_authenticator(store: FakeKeyStore, clock: FakeClock | None = None) -> Authenticator:
-    async def loader(tenant_id: uuid.UUID) -> PolicySnapshot:
+    async def loader(tenant_id: uuid.UUID) -> TenantPolicy:
         return make_policy(tenant_id)
 
     return Authenticator(

@@ -133,7 +133,7 @@ async def test_invalid_requests(gateway: Gateway) -> None:
     assert resp.status_code == 400 and resp.json()["error"]["code"] == "invalid_request"
 
     resp = await gateway.chat(key, "no-such-model")
-    assert resp.status_code == 400 and resp.json()["error"]["code"] == "model_not_found"
+    assert resp.status_code == 404 and resp.json()["error"]["code"] == "model_not_found"
 
     resp = await gateway.chat(key, headers={"X-Request-Timeout-Ms": "soon"})
     assert resp.status_code == 400 and resp.json()["error"]["code"] == "invalid_request"

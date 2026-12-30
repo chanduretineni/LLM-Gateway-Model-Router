@@ -42,7 +42,8 @@ from llmgw.gateway.resilience.failover import (
     FailoverOrchestrator,
     SyncOutcome,
 )
-from llmgw.gateway.routing.aliases import ChainResolver, RoutePlan
+from llmgw.gateway.routing.policy import RoutePlan
+from llmgw.gateway.routing.router import Router
 from llmgw.gateway.tasks import BackgroundTasks
 from llmgw.gateway.tenancy import TenantContext
 from llmgw.shared.logging import get_logger
@@ -112,13 +113,13 @@ class ChatPipeline:
     def __init__(
         self,
         *,
-        resolver: ChainResolver,
+        router: Router,
         orchestrator: FailoverOrchestrator,
         pricing: PricingCatalog,
         breaker: BreakerPort = NOOP_BREAKER,
         tasks: BackgroundTasks | None = None,
     ) -> None:
-        self.resolver = resolver
+        self.router = router
         self.orchestrator = orchestrator
         self.pricing = pricing
         self.breaker = breaker
@@ -130,8 +131,13 @@ class ChatPipeline:
         """PII / prompt-injection checks (P2-T06). No-op in Phase 1."""
 
     async def route(self, ctx: ChatContext) -> None:
-        """Alias / model -> ordered fallback chain (P2-T01 swaps in the complexity router)."""
-        ctx.plan = self.resolver.resolve(ctx.tenant, ctx.request)
+        """Tenant policy + requested model -> ``RoutePlan`` (tier, fallback chain, policy hash)."""
+        ctx.plan = await self.router.resolve(
+            ctx.tenant,
+            ctx.request,
+            est_prompt_tokens=estimate_prompt_tokens(ctx.upstream.messages),
+            max_tokens=ctx.upstream.max_tokens or 0,
+        )
 
     async def cache_lookup(self, ctx: ChatContext) -> SyncReply | None:
         """Exact + semantic cache (P2-T03/T04). Always a miss in Phase 1."""

@@ -30,7 +30,7 @@ from llmgw.gateway.providers.errors import (
 )
 from llmgw.gateway.providers.registry import ProviderSpec
 from llmgw.gateway.resilience.deadline import RequestDeadline
-from llmgw.gateway.routing.aliases import Hop
+from llmgw.gateway.routing.policy import Candidate
 from llmgw.shared.logging import get_logger
 
 logger = get_logger(__name__)
@@ -82,7 +82,7 @@ class ProviderLookup(Protocol):
 @dataclass(frozen=True, slots=True)
 class SyncOutcome:
     result: UpstreamResult
-    hop: Hop
+    hop: Candidate
     fallback_count: int
     latency_ms: int
 
@@ -98,7 +98,7 @@ class CommittedStream:
     def __init__(
         self,
         *,
-        hop: Hop,
+        hop: Candidate,
         fallback_count: int,
         ttft_ms: int,
         stream: UpstreamStream,
@@ -150,7 +150,7 @@ class FailoverOrchestrator:
 
     async def run_sync(
         self,
-        chain: Sequence[Hop],
+        chain: Sequence[Candidate],
         request: UpstreamRequest,
         deadline: RequestDeadline,
         breaker: BreakerPort = NOOP_BREAKER,
@@ -159,7 +159,7 @@ class FailoverOrchestrator:
         started = time.monotonic()
 
         async def attempt(
-            adapter: ProviderAdapter, hop: Hop, timeouts: HopTimeouts
+            adapter: ProviderAdapter, hop: Candidate, timeouts: HopTimeouts
         ) -> UpstreamResult:
             return await adapter.complete(replace(request, model=hop.model), timeouts)
 
@@ -170,7 +170,7 @@ class FailoverOrchestrator:
 
     async def open_stream_with_failover(
         self,
-        chain: Sequence[Hop],
+        chain: Sequence[Candidate],
         request: UpstreamRequest,
         deadline: RequestDeadline,
         breaker: BreakerPort = NOOP_BREAKER,
@@ -183,7 +183,7 @@ class FailoverOrchestrator:
         started = time.monotonic()
 
         async def attempt(
-            adapter: ProviderAdapter, hop: Hop, timeouts: HopTimeouts
+            adapter: ProviderAdapter, hop: Candidate, timeouts: HopTimeouts
         ) -> tuple[UpstreamStream, list[StreamEvent]]:
             stream = await adapter.open_stream(replace(request, model=hop.model), timeouts)
             held: list[StreamEvent] = []
@@ -212,13 +212,13 @@ class FailoverOrchestrator:
 
     async def _walk(
         self,
-        chain: Sequence[Hop],
+        chain: Sequence[Candidate],
         deadline: RequestDeadline,
         breaker: BreakerPort,
         *,
         stream: bool,
-        attempt: Callable[[ProviderAdapter, Hop, HopTimeouts], Awaitable[_T]],
-    ) -> tuple[_T, Hop, int, bool]:
+        attempt: Callable[[ProviderAdapter, Candidate, HopTimeouts], Awaitable[_T]],
+    ) -> tuple[_T, Candidate, int, bool]:
         """Shared hop loop: ``(value, serving hop, skipped-or-failed hop count, was_probe)``.
 
         A sync success is recorded here. A stream success is only known when the stream ends
@@ -289,7 +289,7 @@ class FailoverOrchestrator:
 
     @staticmethod
     async def _record_failure(
-        breaker: BreakerPort, hop: Hop, exc: ProviderError, was_probe: bool
+        breaker: BreakerPort, hop: Candidate, exc: ProviderError, was_probe: bool
     ) -> None:
         """Failures feed the breaker; neutral results only matter to a probe ("reachable")."""
         if exc.counts_toward_breaker:

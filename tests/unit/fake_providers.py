@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 from llmgw.gateway.providers.base import (
     HopTimeouts,
@@ -17,7 +18,7 @@ from llmgw.gateway.providers.base import (
 from llmgw.gateway.providers.errors import ProviderError
 from llmgw.gateway.providers.registry import ProviderSpec
 from llmgw.gateway.resilience.failover import Acquisition, Decision
-from llmgw.gateway.routing.aliases import Hop
+from llmgw.gateway.routing.policy import Candidate
 from tests.unit.helpers import FakeClock
 
 TIMEOUTS = HopTimeouts(connect=2.0, ttft=10.0, read_idle=30.0, total=60.0)
@@ -138,5 +139,5 @@ class FakeBreaker:
         self.recorded.append((provider, ok, was_probe))
 
 
-def chain(*providers: str, model: str = "m") -> list[Hop]:
-    return [Hop(p, model) for p in providers]
+def chain(*providers: str, model: str = "m") -> list[Candidate]:
+    return [Candidate(p, model, Decimal(0), Decimal(0), 8192) for p in providers]

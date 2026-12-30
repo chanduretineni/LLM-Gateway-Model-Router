@@ -12,7 +12,8 @@ import pytest
 from starlette.types import Receive, Scope, Send
 
 from llmgw.gateway.asgi import build_asgi_stack
-from llmgw.gateway.tenancy import PolicySnapshot, PolicyStore
+from llmgw.gateway.routing.policy import TenantPolicy
+from llmgw.gateway.tenancy import PolicyStore
 from tests.unit.helpers import (
     ADMIN_KEY,
     KEY_ID,
@@ -238,7 +239,7 @@ async def test_lookup_failure_is_503_not_401() -> None:
 async def test_policy_store_ttl_and_invalidate() -> None:
     clock, tid, calls = FakeClock(), uuid.uuid4(), []
 
-    async def loader(tenant_id: uuid.UUID) -> PolicySnapshot:
+    async def loader(tenant_id: uuid.UUID) -> TenantPolicy:
         calls.append(tenant_id)
         return make_policy(tenant_id)
 
@@ -259,7 +260,7 @@ async def test_policy_store_serves_stale_on_error_but_raises_when_cold() -> None
     clock, tid = FakeClock(), uuid.uuid4()
     fail = False
 
-    async def loader(tenant_id: uuid.UUID) -> PolicySnapshot:
+    async def loader(tenant_id: uuid.UUID) -> TenantPolicy:
         if fail:
             raise ConnectionError("db down")
         return make_policy(tenant_id)

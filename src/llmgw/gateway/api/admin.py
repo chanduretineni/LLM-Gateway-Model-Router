@@ -17,7 +17,7 @@ from llmgw.gateway.api.schemas import (
 )
 from llmgw.gateway.asgi.errors import GatewayHTTPError
 from llmgw.gateway.auth_keys import generate_key, hash_key
-from llmgw.gateway.tenancy import PolicySnapshot
+from llmgw.gateway.routing.policy import TenantPolicy
 from llmgw.shared.db.repositories import ApiKeyRepo, PolicyRepo, TenantRepo
 
 router = APIRouter(prefix="/admin/v1")
@@ -62,16 +62,14 @@ async def create_api_key(
 
 
 @router.put("/tenants/{tenant_id}/policy")
-async def update_policy(
-    tenant_id: uuid.UUID, body: PolicyUpdate, request: Request
-) -> PolicySnapshot:
+async def update_policy(tenant_id: uuid.UUID, body: PolicyUpdate, request: Request) -> TenantPolicy:
     changes = body.changes()
     async with request.app.state.session_factory() as session, session.begin():
         repo = PolicyRepo(session)
         row = await repo.update(tenant_id, changes) if changes else await repo.get(tenant_id)
         if row is None:
             raise _tenant_not_found(tenant_id)
-        snapshot = PolicySnapshot.model_validate(row)
+        snapshot = TenantPolicy.model_validate(row)
     request.app.state.policy_store.invalidate(tenant_id)
     return snapshot
 

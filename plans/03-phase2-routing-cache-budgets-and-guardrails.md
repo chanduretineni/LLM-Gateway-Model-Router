@@ -56,10 +56,10 @@ flowchart LR
 - Orchestrator and `GET /v1/models` consume `RoutePlan` (Phase 1 stub resolver deleted).
 
 **Todo**
-- [ ] `src/llmgw/gateway/routing/policy.py` (`TenantPolicy` pydantic view of the §3 row, `RoutePlan`, `Candidate`), `routing/router.py` (`Router.resolve`), delete `routing/aliases.py` stub and adapt `chat.py` / `failover.py` call sites.
-- [ ] `src/llmgw/gateway/routing/catalog.py` (in-memory catalog snapshot from DB, 15 s TTL, stale-if-error).
-- [ ] `tests/unit/test_router.py` — table-driven: alias, concrete id with 1/2 hosts, pinned, allowlist denial, tenant chain override, inactive provider dropped, tools capability filter (Anthropic/Gemini removed), context window filter, 3-hop truncation, `policy_hash` stable and changes when `pii_mode` or `cache_epoch` changes.
-- [ ] `tests/integration/test_router_chat.py` (tenant with custom `tier_chains` is served by the expected provider via `X-Gateway-Provider`).
+- [x] `src/llmgw/gateway/routing/policy.py` (`TenantPolicy` pydantic view of the §3 row, `RoutePlan`, `Candidate`), `routing/router.py` (`Router.resolve`), delete `routing/aliases.py` stub and adapt `chat.py` / `failover.py` call sites.
+- [x] `src/llmgw/gateway/routing/catalog.py` (in-memory catalog snapshot from DB, 15 s TTL, stale-if-error).
+- [x] `tests/unit/test_router.py` — table-driven: alias, concrete id with 1/2 hosts, pinned, allowlist denial, tenant chain override, inactive provider dropped, tools capability filter (Anthropic/Gemini removed), context window filter, 3-hop truncation, `policy_hash` stable and changes when `pii_mode` or `cache_epoch` changes.
+- [x] `tests/integration/test_router_chat.py` (tenant with custom `tier_chains` is served by the expected provider via `X-Gateway-Provider`).
 
 **Verify**
 ```bash
@@ -67,11 +67,16 @@ make infra-up && docker compose up -d --build --wait mock-a mock-b mock-c
 uv run pytest tests/unit/test_router.py tests/integration/test_router_chat.py -q
 uv run pytest tests/integration/test_chat_sync.py tests/integration/test_stream_failover.py -q   # Phase 1 regressions
 ```
-**Status:** `[ ] pending`
+**Status:** `[x] done`
 **Handoff notes**
 - Provides: `Router`, `RoutePlan`, `Candidate(provider, model, in_rate, out_rate, context_window)`, `PolicyStore` returning typed `TenantPolicy`.
 - Next tasks rely on: `plan.effective_tier`, `plan.policy_hash`, `plan.chain` (cache keys, budget estimation, dry-run).
-- On completion (fill): …
+- On completion (2026-12-30):
+  - **New:** `routing/policy.py` (`TenantPolicy` — the old `tenancy.PolicySnapshot`, renamed and moved; `Candidate(provider, model, in_rate, out_rate, context_window)`; `RoutePlan(effective_tier, chain, reason, policy_hash)`; `compute_policy_hash(tier, pii_mode, cache_epoch)` = §5 hash with `CACHE_SCHEMA_VERSION = 1`), `routing/catalog.py` (`CatalogStore.snapshot()` → `CatalogSnapshot` of **enabled** rows; 15 s TTL, stale-if-error, failed reload retried after the next TTL), `routing/router.py` (`Router(tiers, providers, catalog)`; `await resolve(tenant, request, *, est_prompt_tokens, max_tokens) -> RoutePlan`; `await visible_models(tenant)`; rules/filters in the module docstring). **Deleted:** `routing/aliases.py` (`Hop`/`ChainResolver`).
+  - **Wiring:** `ChatPipeline(router=...)` (`pipeline.router`, `route()` is now async and passes `estimate_prompt_tokens(upstream.messages)` + `upstream.max_tokens`); `FailoverOrchestrator`/`SyncOutcome`/`CommittedStream` use `Candidate` where they used `Hop` (`outcome.hop.provider/.model` unchanged); `main.py` builds `Router(tiers, registry, CatalogStore(db_price_loader(...)))`; `/v1/models` = `router.visible_models(tenant)` (aliases incl. tenant custom tiers, then catalog models of *active* providers, filtered by `allowed_models`).
+  - **Decisions (documented in `router.py`):** order is alias → catalog model id → `provider:model` (so ids containing `:` such as `llama3:8b` stay model ids); `allowed_models` is matched against the *requested name* (an allowed alias authorizes its whole chain; `provider:model` is also allowed via its model part); unknown model and allowlist denial are both **`404 model_not_found`** (same status so the allowlist doesn't leak existence) — this changes the Phase 1 stub's `400`, so `tests/integration/test_chat_sync.py::test_invalid_requests` now asserts 404; tier-chain entries missing from / disabled in the catalog or malformed are dropped (warning log); no active/tool-capable provider → `503 no_provider_available`; `auto` → `policy.default_model` (or `fast_tier` if that is `auto`), reason `auto->alias:tier-fast`.
+  - **For P2-T02:** replace the `AUTO_ALIAS` branch in `Router._select` with the scorer (reason `auto:score=…`). **For P2-T03/05/06:** use `ctx.plan.policy_hash`, `ctx.plan.effective_tier`, `ctx.plan.chain[i].in_rate/out_rate/context_window` (budget estimation can use the candidate rates instead of `PricingCatalog`).
+  - **Not done / notes:** README routing section not written (README has no routing section yet; the rules live in the `router.py` docstring). `PricingCatalog` and `CatalogStore` are separate 15 s caches over the same `db_price_loader` (pricing cache has no stale-if-error; left untouched).
 
 ---
 
