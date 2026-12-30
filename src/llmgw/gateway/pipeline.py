@@ -32,9 +32,15 @@ from llmgw.gateway.api.sse import (
 from llmgw.gateway.asgi.errors import GatewayHTTPError
 from llmgw.gateway.budget.pricing import PricingCatalog, UnknownModelError
 from llmgw.gateway.cache.exact import CacheEntryV1, ExactCache
-from llmgw.gateway.cache.keys import canonical_request_hash, exact_cache_key
+from llmgw.gateway.cache.keys import (
+    canonical_request_hash,
+    context_hash,
+    exact_cache_key,
+    last_user_message_text,
+)
 from llmgw.gateway.cache.replay import ReplayBuilder
 from llmgw.gateway.cache.safety import BypassReason, decide
+from llmgw.gateway.cache.semantic import SemanticCache
 from llmgw.gateway.metrics import CACHE_REQUESTS, ROUTE_COMPLEXITY_SCORE
 from llmgw.gateway.providers.base import UpstreamRequest, UpstreamResult
 from llmgw.gateway.providers.base import Usage as UpstreamUsage
@@ -131,6 +137,7 @@ class ChatPipeline:
         breaker: BreakerPort = NOOP_BREAKER,
         tasks: BackgroundTasks | None = None,
         exact_cache: ExactCache | None = None,
+        semantic_cache: SemanticCache | None = None,
         replay: ReplayBuilder | None = None,
     ) -> None:
         self.router = router
@@ -139,6 +146,7 @@ class ChatPipeline:
         self.breaker = breaker
         self.tasks = tasks or BackgroundTasks()
         self.exact_cache = exact_cache
+        self.semantic_cache = semantic_cache
         self.replay = replay or ReplayBuilder()
 
     # ------------------------------------------------------------------ stage slots
@@ -158,31 +166,66 @@ class ChatPipeline:
             ROUTE_COMPLEXITY_SCORE.observe(ctx.plan.complexity.score)
 
     async def cache_lookup(self, ctx: ChatContext) -> CacheEntryV1 | None:
-        """Exact cache (P2-T03; the semantic tier follows in P2-T04). A hit sets ``EXACT_HIT``.
+        """Cache stage (exact -> semantic -> miss).
 
         Bypassed requests neither read nor write; a backend failure is just a miss.
         """
-        if self.exact_cache is None or ctx.plan is None:
+        if ctx.plan is None:
             return None
-        decision = decide(
-            ctx.request, ctx.headers, ctx.tenant.policy, ctx.plan, ctx.guardrail_flags
-        )
-        if decision.bypass_reason is not None:
-            ctx.cache_bypass_reason = decision.bypass_reason
+
+        # 1. Exact cache tier
+        if self.exact_cache is not None:
+            exact_dec = decide(
+                ctx.request, ctx.headers, ctx.tenant.policy, ctx.plan, ctx.guardrail_flags
+            )
+            if exact_dec.bypass_reason is not None:
+                ctx.cache_bypass_reason = exact_dec.bypass_reason
+            elif exact_dec.read:
+                ctx.cache_key = exact_cache_key(
+                    ctx.tenant.id,
+                    ctx.plan.policy_hash,
+                    canonical_request_hash(ctx.upstream, ctx.plan.chain[0].model),
+                )
+                entry = await self.exact_cache.get(ctx.cache_key)
+                if entry is not None:
+                    ctx.cache_status = "EXACT_HIT"
+                    CACHE_REQUESTS.labels(result="exact_hit").inc()
+                    return entry
+
+        # 2. Semantic cache tier
+        if self.semantic_cache is not None:
+            sem_dec = decide(
+                ctx.request,
+                ctx.headers,
+                ctx.tenant.policy,
+                ctx.plan,
+                ctx.guardrail_flags,
+                semantic=True,
+            )
+            if sem_dec.bypass_reason is not None and ctx.cache_bypass_reason is None:
+                ctx.cache_bypass_reason = sem_dec.bypass_reason
+            elif sem_dec.read:
+                last_user_text = last_user_message_text(ctx.upstream.messages)
+                if last_user_text is not None:
+                    ctx_hash = context_hash(ctx.upstream, ctx.plan.chain[0].model)
+                    entry = await self.semantic_cache.lookup(
+                        ctx.tenant.id,
+                        ctx.plan.policy_hash,
+                        ctx_hash,
+                        last_user_text,
+                        ctx.tenant.policy.semantic_threshold,
+                    )
+                    if entry is not None:
+                        ctx.cache_status = "SEMANTIC_HIT"
+                        CACHE_REQUESTS.labels(result="semantic_hit").inc()
+                        return entry
+
+        # 3. Miss or Bypass
+        if ctx.cache_bypass_reason is not None:
             CACHE_REQUESTS.labels(result="bypass").inc()
-            return None
-        ctx.cache_key = exact_cache_key(
-            ctx.tenant.id,
-            ctx.plan.policy_hash,
-            canonical_request_hash(ctx.upstream, ctx.plan.chain[0].model),
-        )
-        entry = await self.exact_cache.get(ctx.cache_key)
-        if entry is None:
+        else:
             CACHE_REQUESTS.labels(result="miss").inc()
-            return None
-        ctx.cache_status = "EXACT_HIT"
-        CACHE_REQUESTS.labels(result="exact_hit").inc()
-        return entry
+        return None
 
     async def _hit_headers(self, ctx: ChatContext, entry: CacheEntryV1) -> dict[str, str]:
         return build_gateway_headers(
@@ -306,17 +349,36 @@ class ChatPipeline:
             route=ctx.plan.reason if ctx.plan else None,
             cache=ctx.cache_status,
         )
-        if (
-            outcome.status == 200
-            and outcome.cache_entry is not None
-            and ctx.cache_key is not None
-            and self.exact_cache is not None
-        ):
-            self.tasks.spawn(
-                self.exact_cache.set(
-                    ctx.cache_key, outcome.cache_entry, ctx.tenant.policy.cache_ttl_s
+        if outcome.status == 200 and outcome.cache_entry is not None and ctx.plan is not None:
+            if ctx.cache_key is not None and self.exact_cache is not None:
+                self.tasks.spawn(
+                    self.exact_cache.set(
+                        ctx.cache_key, outcome.cache_entry, ctx.tenant.policy.cache_ttl_s
+                    )
                 )
-            )
+            if self.semantic_cache is not None:
+                sem_dec = decide(
+                    ctx.request,
+                    ctx.headers,
+                    ctx.tenant.policy,
+                    ctx.plan,
+                    ctx.guardrail_flags,
+                    semantic=True,
+                )
+                if sem_dec.write:
+                    last_user_text = last_user_message_text(ctx.upstream.messages)
+                    if last_user_text is not None:
+                        ctx_hash = context_hash(ctx.upstream, ctx.plan.chain[0].model)
+                        self.tasks.spawn(
+                            self.semantic_cache.store(
+                                ctx.tenant.id,
+                                ctx.plan.policy_hash,
+                                ctx_hash,
+                                last_user_text,
+                                outcome.cache_entry,
+                                ctx.tenant.policy.cache_ttl_s,
+                            )
+                        )
 
     @asynccontextmanager
     async def _finalize_on_failure(self, ctx: ChatContext) -> AsyncIterator[None]:

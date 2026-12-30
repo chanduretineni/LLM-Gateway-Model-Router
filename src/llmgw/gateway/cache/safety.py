@@ -46,15 +46,19 @@ def decide(
     request: ChatCompletionRequest,
     headers: Mapping[str, str],
     policy: TenantPolicy,
-    plan: RoutePlan,  # unused by the exact tier; the semantic tier's tier bypass reads it (P2-T04)
+    plan: RoutePlan,
     guardrail_flags: Collection[str] = (),
+    *,
+    semantic: bool = False,
 ) -> CacheDecision:
-    """Exact-tier decision; the first matching rule wins (order = reason precedence)."""
+    """Cache safety decision; the first matching rule wins (order = reason precedence)."""
     reason: BypassReason | None = None
-    if not policy.cache_enabled:
+    if not policy.cache_enabled or (semantic and not policy.semantic_cache_enabled):
         reason = BypassReason.TENANT_DISABLED
     elif _client_opted_out(headers):
         reason = BypassReason.CLIENT_NO_CACHE
+    elif semantic and plan.effective_tier in policy.semantic_bypass_tiers:
+        reason = BypassReason.SENSITIVE_TIER
     elif request.temperature is None or request.temperature > MAX_CACHEABLE_TEMPERATURE:
         reason = BypassReason.TEMPERATURE
     elif request.tools:

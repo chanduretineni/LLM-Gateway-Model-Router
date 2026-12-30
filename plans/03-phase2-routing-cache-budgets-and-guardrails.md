@@ -173,10 +173,10 @@ uv run pytest tests/unit/test_cache_keys.py tests/unit/test_cache_safety.py test
 - Dockerfile: `ARG PRELOAD_EMBEDDING_MODEL=true` runs one `TextEmbedding(...)` init so the ONNX model is baked into the image (`FASTEMBED_CACHE_PATH=/opt/fastembed`); compose default `EMBEDDER=fastembed`, tests/CI `EMBEDDER=mock`.
 
 **Todo**
-- [ ] `src/llmgw/gateway/cache/embedder.py`, `cache/semantic.py` (`build_filter`, `ensure_collection`, `sweeper`), wire stage + lifespan, `/readyz` degraded reporting, Dockerfile preload step, `.env.example` (`EMBEDDER`, `SEMANTIC_LOOKUP_TIMEOUT_MS=75`, `FASTEMBED_CACHE_PATH`).
-- [ ] `tests/unit/test_mock_embedder.py`, `tests/unit/test_semantic_filter.py` (every generated filter contains the four mandatory `must` conditions; calling `lookup` without tenant raises `TypeError`).
-- [ ] `tests/integration/test_semantic_cache.py` (collection name suffix `_test`): paraphrase-variant → `SEMANTIC_HIT` with 0 extra upstream calls; different system prompt (→ different `context_hash`) → miss; threshold 0.999 tenant → miss; TTL expiry via short `expires_at`; bypass rules identical to exact; Qdrant dead URL → 200 `MISS`; semantic hit replayed as SSE.
-- [ ] `tests/integration/test_fastembed_smoke.py` (`@pytest.mark.slow`; downloads model on first run; asserts near-duplicate ≥ 0.94, unrelated < 0.7). **Calibration note:** real paraphrase cosine often lands 0.85–0.95 — document per-tenant `semantic_threshold` tuning in README instead of silently weakening the default.
+- [x] `src/llmgw/gateway/cache/embedder.py`, `cache/semantic.py` (`build_filter`, `ensure_collection`, `sweeper`), wire stage + lifespan, `/readyz` degraded reporting, Dockerfile preload step, `.env.example` (`EMBEDDER`, `SEMANTIC_LOOKUP_TIMEOUT_MS=75`, `FASTEMBED_CACHE_PATH`).
+- [x] `tests/unit/test_mock_embedder.py`, `tests/unit/test_semantic_filter.py` (every generated filter contains the four mandatory `must` conditions; calling `lookup` without tenant raises `TypeError`).
+- [x] `tests/integration/test_semantic_cache.py` (collection name suffix `_test`): paraphrase-variant → `SEMANTIC_HIT` with 0 extra upstream calls; different system prompt (→ different `context_hash`) → miss; threshold 0.999 tenant → miss; TTL expiry via short `expires_at`; bypass rules identical to exact; Qdrant dead URL → 200 `MISS`; semantic hit replayed as SSE.
+- [x] `tests/integration/test_fastembed_smoke.py` (`@pytest.mark.slow`; downloads model on first run; asserts near-duplicate ≥ 0.94, unrelated < 0.7). **Calibration note:** real paraphrase cosine often lands 0.85–0.95 — document per-tenant `semantic_threshold` tuning in README instead of silently weakening the default.
 
 **Verify**
 ```bash
@@ -185,11 +185,18 @@ EMBEDDER=mock uv run pytest tests/unit/test_mock_embedder.py tests/unit/test_sem
 uv run pytest tests/integration/test_fastembed_smoke.py -m slow -q       # optional locally; nightly in CI
 uv run python -c "import importlib.util,sys; sys.exit(1 if importlib.util.find_spec('torch') else 0)"
 ```
-**Status:** `[ ] pending`
+**Status:** `[x] done`
 **Handoff notes**
 - Provides: `SemanticCache`, `Embedder` implementations, collection bootstrap, sweeper.
 - Next tasks rely on: payload schema/ids exactly as §5; isolation tests (T07) import `build_filter`.
-- On completion (fill): _real-model similarity numbers observed (for the README calibration section):_ …
+- On completion (2026-12-30):
+  - **Embedder layer (`src/llmgw/gateway/cache/embedder.py`):** `Embedder` protocol (`embed(texts)`), `MockEmbedder` (lowercase tokenization, stop-word filtering, 384-d signed feature hashing with L2-normalization; case/punctuation/word-order/stop-word variants >= 0.95 cosine; unrelated < 0.5), `FastEmbedEmbedder` (`BAAI/bge-small-en-v1.5`, 384-d, `asyncio.to_thread`, lazy singleton with `warm_up()`). No `torch` dependency anywhere.
+  - **Qdrant semantic cache & tenant isolation (`src/llmgw/gateway/cache/semantic.py`):** `ensure_collection()` creates vector collection (384-d, cosine, `m=0, payload_m=16`) and payload indexes (`tenant_id` with `is_tenant=True`, `policy_hash`, `context_hash`, `expires_at`). `build_filter(tenant_id, policy_hash, context_hash, now)` creates the mandatory 4-condition `must` filter. `SemanticCache.lookup(tenant_id, ...)` enforces `tenant_id` as a required positional arg and operates under a hard 75 ms timeout. `store()` upserts deterministic `uuid5` point IDs with `wait=False`. Background sweeper purges expired entries every 10 min and cancels cleanly on shutdown.
+  - **Pipeline integration:** Cache stage runs exact -> semantic -> miss. Semantic hit sets `X-Gateway-Cache: SEMANTIC_HIT`, `X-Gateway-Cost-Usd: 0.000000`, TTFT, replays identically via JSON/SSE, and does not write to the exact cache.
+  - **Real ONNX Model Calibration:** Observed `BAAI/bge-small-en-v1.5` cosine similarities:
+    - Base vs Near-duplicate: `0.9625`
+    - Base vs Paraphrase: `0.9046`
+    - Base vs Unrelated: `0.3034`
 
 ---
 

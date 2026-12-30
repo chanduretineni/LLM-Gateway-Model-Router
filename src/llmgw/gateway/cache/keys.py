@@ -48,6 +48,24 @@ def _without_last_user_message(messages: Sequence[Mapping[str, Any]]) -> list[Ma
     return list(messages)
 
 
+def last_user_message_text(messages: Sequence[Mapping[str, Any]]) -> str | None:
+    """Extract string content of the last user message for embedding (§5)."""
+    for index in range(len(messages) - 1, -1, -1):
+        if messages[index].get("role") == "user":
+            content = messages[index].get("content")
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                parts = [
+                    p.get("text", "")
+                    for p in content
+                    if isinstance(p, Mapping) and p.get("type") == "text"
+                ]
+                return "".join(parts)
+            return str(content or "") if content is not None else None
+    return None
+
+
 def context_hash(request: UpstreamRequest, model_effective: str) -> str:
     """Hash of everything *except* the last user message (used by the semantic tier, ADR-5)."""
     payload = {

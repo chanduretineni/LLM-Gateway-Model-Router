@@ -27,6 +27,9 @@ async def _redis(request: Request) -> None:
 
 
 async def _qdrant(request: Request) -> None:
+    sem = getattr(request.app.state, "semantic_cache", None)
+    if sem is not None and not sem.available:
+        raise RuntimeError("qdrant semantic cache not initialized")
     url = request.app.state.settings.qdrant_url.rstrip("/")
     response = await request.app.state.health_client.get(f"{url}/readyz")
     response.raise_for_status()

@@ -54,6 +54,10 @@ class Settings(BaseSettings):
         default="http://localhost:6333",
         description="Qdrant vector database URL",
     )
+    qdrant_collection: str = Field(
+        default="semantic_cache",
+        description="Qdrant collection name for semantic cache",
+    )
     kafka_bootstrap_servers: str = Field(
         default="localhost:19092",
         description="Kafka/Redpanda bootstrap servers",
@@ -63,6 +67,15 @@ class Settings(BaseSettings):
     embedder: str = Field(
         default="mock",
         description="Embedding model backend (mock | fastembed)",
+    )
+    semantic_lookup_timeout_ms: int = Field(
+        default=75,
+        ge=1,
+        description="Hard deadline in milliseconds for semantic cache lookup (embed + Qdrant)",
+    )
+    fastembed_cache_path: str = Field(
+        default="/opt/fastembed",
+        description="Directory for cached fastembed ONNX models",
     )
     telemetry_queue_size: int = Field(
         default=10000,
