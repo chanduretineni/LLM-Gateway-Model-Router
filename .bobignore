@@ -1,0 +1,8 @@
+﻿.venv/
+uv.lock
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+__pycache__/
+tests/fixtures/
+plans/02-phase1-core-proxy-resilience-and-auth.md
