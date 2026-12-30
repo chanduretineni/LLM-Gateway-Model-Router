@@ -12,7 +12,7 @@ import asyncio
 import os
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +24,9 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmgw.config import Settings
+from llmgw.shared.db.seed import seed_catalog
 from llmgw.shared.db.session import create_engine, create_session_factory
+from tests.gateway_harness import CHAOS_BREAKER, Gateway, running_gateway, wait_until
 
 TEST_DB_NAME = "llmgw_test"
 TEST_REDIS_DB = 15
@@ -62,6 +64,22 @@ def test_database_url() -> str:
         env={**os.environ, "DATABASE_URL": test_url},
     )
     return test_url
+
+
+@pytest.fixture(scope="session")
+def seeded_database_url(test_database_url: str) -> str:
+    """``test_database_url`` with the ``model_catalog`` pricing seed upserted."""
+
+    async def _seed() -> None:
+        engine = create_engine(test_database_url)
+        try:
+            async with create_session_factory(engine)() as session, session.begin():
+                await seed_catalog(session)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_seed())
+    return test_database_url
 
 
 @pytest.fixture(scope="session")
@@ -137,3 +155,51 @@ async def mock_control() -> AsyncIterator[Callable[[str], MockControl]]:
         finally:
             for control in controls.values():
                 await control.reset()
+
+
+@pytest_asyncio.fixture
+async def two_gateways(
+    seeded_database_url: str, test_redis_url: str
+) -> AsyncIterator[tuple[Gateway, Gateway]]:
+    """Two independent ``create_app()`` instances (replicas) sharing Redis, Postgres and mocks."""
+    async with (
+        running_gateway(
+            seeded_database_url, test_redis_url, breaker=CHAOS_BREAKER, reset_breakers=True
+        ) as first,
+        running_gateway(
+            seeded_database_url, test_redis_url, breaker=CHAOS_BREAKER, reset_breakers=False
+        ) as second,
+    ):
+        yield first, second
+
+
+WaitForBreakerState = Callable[..., Awaitable[None]]
+
+
+@pytest.fixture
+def wait_for_breaker_state() -> WaitForBreakerState:
+    """``await wait_for_breaker_state(gateway, "mock-a", "OPEN", timeout=10, drive=None)``.
+
+    Polls ``GET /admin/v1/breakers`` (never a bare sleep). OPEN -> HALF_OPEN -> CLOSED only
+    advances on traffic, so pass ``drive`` (an async callable) to send a request per poll.
+    """
+
+    async def wait(
+        gateway: Gateway,
+        provider: str,
+        state: str,
+        timeout: float = 10.0,  # noqa: ASYNC109
+        drive: Callable[[], Awaitable[object]] | None = None,
+    ) -> None:
+        async def reached() -> bool:
+            if drive is not None:
+                await drive()
+            return (await gateway.breaker(provider))["state"] == state
+
+        try:
+            await wait_until(reached, timeout=timeout, interval=0.1)
+        except TimeoutError:
+            last = await gateway.breaker(provider)
+            raise AssertionError(f"{provider} breaker never reached {state}: {last}") from None
+
+    return wait

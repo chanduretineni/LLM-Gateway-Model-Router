@@ -104,11 +104,12 @@ services:
     restart: "no"
 
   # ------------------------------------------------- app
-  # mock-a/b/c run by default (P1-T05); the rest keep `profiles: ["app"]` until their tasks land.
+  # mock-a/b/c, migrate and gateway run by default; telemetry-consumer keeps `profiles: ["app"]`
+  # until its task lands.
   migrate:
     <<: *app-image
-    profiles: ["app"]
-    command: ["alembic", "upgrade", "head"]
+    # Idempotent: schema to head, then upsert the model_catalog pricing seed.
+    command: ["sh", "-c", "alembic upgrade head && python -m llmgw.shared.db.seed"]
     environment:
       <<: *app-env
     depends_on:
@@ -118,7 +119,6 @@ services:
 
   gateway:
     <<: *app-image
-    profiles: ["app"]
     command:
       - uvicorn
       - llmgw.gateway.main:create_app
@@ -133,7 +133,12 @@ services:
       MOCK_B_URL: http://mock-b:9002/v1
       MOCK_C_URL: http://mock-c:9003/v1
     ports:
-      - "8000:8000"
+      - "${GATEWAY_HOST_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3)"]
+      interval: 3s
+      timeout: 4s
+      retries: 20
     depends_on:
       migrate:
         condition: service_completed_successfully

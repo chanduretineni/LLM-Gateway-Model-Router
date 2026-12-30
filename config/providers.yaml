@@ -1,6 +1,9 @@
 # Provider registry (§7.7). A provider is active iff `enabled` and (no `api_key_env` or the
 # env var / .env value is present). ${VAR:-default} is expanded from the environment.
 # Real providers stay inactive until their key is set — switching to them needs no code change.
+# Circuit breaker thresholds default to window_ms=30000 min_calls=10 failure_rate=0.5
+# failure_count=5 cooldown_ms=15000 probe_lease_ms=10000; override per provider with e.g.
+#   mock-a: {..., breaker: {cooldown_ms: 5000, failure_count: 3}}
 defaults:
   timeouts:           # seconds; per-provider `timeouts:` overrides any of these
     connect_s: 2.0

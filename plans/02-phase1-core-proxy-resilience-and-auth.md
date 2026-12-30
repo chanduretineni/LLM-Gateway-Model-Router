@@ -5,11 +5,11 @@
 > **Estimate:** ~39 focused hours (≈ 5 working days, week 1).
 
 ## Phase 1 exit criteria (all must be true before starting Phase 2)
-- [ ] `docker compose up -d --wait` brings up infra + `mock-a/b/c` + `gateway`; `curl localhost:8000/readyz` → 200.
-- [ ] Official OpenAI-style request (curl) works for `stream:false` and `stream:true` with all `X-Gateway-*` headers (cache header is `MISS`; cost header is computed from the pricing catalog).
-- [ ] 429-burst chaos test passes: **0 client errors**, breaker `CLOSED→OPEN→HALF_OPEN→CLOSED`, traffic shifts and recovers.
-- [ ] Pre-first-token stream failure → transparent fallback; mid-stream failure → clean SSE error + `[DONE]` + breaker failure recorded.
-- [ ] `make lint typecheck test-unit` green; `make test-int test-chaos` green against compose stack.
+- [x] `docker compose up -d --wait` brings up infra + `mock-a/b/c` + `gateway`; `curl localhost:8000/readyz` → 200. _(verified on `localhost:8010` via `GATEWAY_HOST_PORT=8010` because host `8000` was bound by an unrelated stack; default stays `8000`.)_
+- [x] Official OpenAI-style request (curl) works for `stream:false` and `stream:true` with all `X-Gateway-*` headers (cache header is `MISS`; cost header is computed from the pricing catalog).
+- [x] 429-burst chaos test passes: **0 client errors**, breaker `CLOSED→OPEN→HALF_OPEN→CLOSED`, traffic shifts and recovers.
+- [x] Pre-first-token stream failure → transparent fallback; mid-stream failure → clean SSE error + `[DONE]` + breaker failure recorded.
+- [x] `make lint typecheck test-unit` green; `make test-int test-chaos` green against compose stack.
 
 ## Dependency graph
 ```mermaid
@@ -271,11 +271,11 @@ make lint typecheck
 - Provider metrics hooks stubbed via `gateway/metrics.py` (just the registry object; metrics added in P1-T09/P3-T04).
 
 **Todo**
-- [ ] `src/llmgw/gateway/api/schemas.py` (extend: `ChatCompletionRequest`, `ChatCompletionResponse`, `Usage`), `api/chat.py` (sync branch), `api/models.py`.
-- [ ] `src/llmgw/gateway/resilience/deadline.py`, `resilience/failover.py` (+ `BreakerPort`, `NoopBreaker`), `src/llmgw/gateway/routing/aliases.py` (static resolver stub), `src/llmgw/gateway/metrics.py` (registry stub).
-- [ ] `src/llmgw/gateway/api/headers.py` (`build_gateway_headers(...)`).
-- [ ] compose: enable `gateway` + `migrate` services (command `uvicorn llmgw.gateway.main:create_app --factory --host 0.0.0.0 --port 8000`).
-- [ ] `tests/unit/test_deadline.py` (hop budget math, 60 % rule, skip rule, header override cap), `tests/unit/test_failover_sync.py` (fake adapters: primary 500 → secondary OK count=1; 400 not retried; all fail → 502; deadline → 504; 401 provider → fallback + neutral), `tests/integration/test_chat_sync.py` (headers present and well-formed; fallback via mock fault; `GET /v1/models`; invalid key 401).
+- [x] `src/llmgw/gateway/api/schemas.py` (extend: `ChatCompletionRequest`, `ChatCompletionResponse`, `Usage`), `api/chat.py` (sync branch), `api/models.py`.
+- [x] `src/llmgw/gateway/resilience/deadline.py`, `resilience/failover.py` (+ `BreakerPort`, `NoopBreaker`), `src/llmgw/gateway/routing/aliases.py` (static resolver stub), `src/llmgw/gateway/metrics.py` (registry stub).
+- [x] `src/llmgw/gateway/api/headers.py` (`build_gateway_headers(...)`).
+- [x] compose: enable `gateway` + `migrate` services (command `uvicorn llmgw.gateway.main:create_app --factory --host 0.0.0.0 --port 8000`).
+- [x] `tests/unit/test_deadline.py` (hop budget math, 60 % rule, skip rule, header override cap), `tests/unit/test_failover_sync.py` (fake adapters: primary 500 → secondary OK count=1; 400 not retried; all fail → 502; deadline → 504; 401 provider → fallback + neutral), `tests/integration/test_chat_sync.py` (headers present and well-formed; fallback via mock fault; `GET /v1/models`; invalid key 401).
 
 **Verify**
 ```bash
@@ -283,11 +283,21 @@ make infra-up && docker compose up -d --build --wait mock-a mock-b mock-c
 uv run pytest tests/unit/test_deadline.py tests/unit/test_failover_sync.py tests/integration/test_chat_sync.py -q
 docker compose up -d --build --wait gateway && curl -s localhost:8000/readyz
 ```
-**Status:** `[ ] pending`
+**Status:** `[x] done`
 **Handoff notes**
 - Provides: `ChatPipeline` skeleton with explicit stage slots (guardrails → route → cache → budget → dispatch → finalize) as no-op/ stub stages that Phase 2 fills; `BreakerPort`, `ChainResolver`, `RoutePlan`.
 - Next tasks rely on: `FailoverOrchestrator` signature; `finalize()` hook that later reconciles budget, writes cache, emits telemetry (stub now).
-- On completion (fill): …
+- On completion (fill):
+  - _Files:_ `gateway/pipeline.py` (`ChatPipeline`, `ChatContext`, `FinalizeOutcome`, `build_upstream_request`), `resilience/deadline.py` (`RequestDeadline`, `effective_budget_ms`), `resilience/failover.py` (`FailoverOrchestrator(providers)`, `run_sync(chain, request, deadline, breaker=NOOP_BREAKER) -> SyncOutcome`, `BreakerPort` = `acquire(provider) -> Acquisition(decision: ALLOW|PROBE|DENY, retry_in_ms)` + `record(provider, ok, was_probe)`, `NoopBreaker`), `routing/aliases.py` (`Hop`, `RoutePlan(requested_model, chain, reason)`, `ChainResolver.resolve(tenant, request)`), `api/headers.py`, `api/chat.py`, `api/models.py`, `metrics.py` (`REGISTRY` only).
+  - _Hop loop (`FailoverOrchestrator._walk`, shared with P1-T08):_ per hop: compute `HopTimeouts` first (so an acquired probe lease is never wasted) → `breaker.acquire` → adapter call. `DENY` hops are skipped and count toward `X-Gateway-Fallback-Count`. Failures with `counts_toward_breaker` → `record(ok=False)`; neutral failures (401/403/400) record nothing unless the hop was a probe, in which case `record(ok=True, was_probe=True)` ("reachable"). Success → `record(ok=True)`. `ClientRequestError` → `GatewayHTTPError(status, code, detail)` with no fallback. Exhaustion: `504 deadline_exceeded` if time ran out (before a hop could start, or after the last attempt), `503 upstream_unavailable` + `Retry-After` if every hop was breaker-denied, else `502 upstream_unavailable`.
+  - _Deadline:_ `min(X-Request-Timeout-Ms or policy.request_deadline_ms, policy.request_deadline_ms)`; non-positive/garbage header → `400 invalid_request`. Hop `connect/ttft/total` are capped at 60 % of the remaining time while later candidates remain (last candidate: all of it); `< 250 ms` left → hop not started. `hop_timeouts(..., stream=True)` keeps ttft capped but lets `total` span the whole remaining time (used by P1-T08).
+  - _Resolver:_ tier alias → its chain; `auto` → tenant `policy.fast_tier` (complexity routing is P2-T01); concrete model id → every hop serving it across tiers (deduped, tier order); tenant `policy.tier_chains` override the YAML tiers; inactive providers are dropped; unknown model → `400 model_not_found`; an all-inactive chain surfaces as `502`.
+  - _Request mapping:_ `max_tokens` is always sent upstream: `min(max_completion_tokens or max_tokens, policy.max_output_tokens_cap)`, or the cap when absent. Messages are forwarded with `model_dump(exclude_unset=True)` (extras kept). Unknown top-level request fields are accepted but not forwarded.
+  - _Headers/cost:_ `X-Gateway-Model` is the upstream's reported model (`raw_model`); cost = `PricingCatalog.cost_micro(provider, hop.model, usage)` using provider usage or the shared `ceil(len/4)` estimate; a model missing from the catalog logs `pricing_missing` and reports `0.000000`. `X-Gateway-TTFT-Ms` for sync = elapsed time inside the orchestrator (all hops). `PricingCatalog.prices()` was added for `/v1/models` (aliases first, then enabled catalog models deduped by id).
+  - _Config plumbing:_ YAML env expansion now accepts an explicit mapping; the gateway lifespan expands `providers.yaml`/`routing.default.yaml` with `settings_env(settings)` (process env > `.env` > YAML default) so `.env` overrides such as `MOCK_A_URL=…:9011` apply to host-run apps/tests too. `load_routing_yaml` added.
+  - _Compose deviations:_ dropped `profiles: ["app"]` from `migrate` + `gateway` (only `telemetry-consumer` keeps it). `migrate` now runs `alembic upgrade head && python -m llmgw.shared.db.seed` (idempotent upsert) so a fresh stack has pricing for the cost header. `gateway` gained a `/readyz` healthcheck (so `up --wait` blocks until ready) and its host port is `${GATEWAY_HOST_PORT:-8000}:8000` (`.env.example` + `scripts/wait_for_stack.py` updated; container-to-container URLs still use internal ports). Host `8000` was bound by an unrelated stack on this machine, so local runs pass `GATEWAY_HOST_PORT=8010` explicitly.
+  - _Test harness:_ `tests/gateway_harness.py` (`running_gateway`, `Gateway.chat/tenant_key/set_policy/sql`), `seeded_database_url` fixture in `tests/conftest.py` (seeds `llmgw_test.model_catalog`), `tests/unit/fake_providers.py` (fake adapters/providers/breaker).
+  - _Edge cases:_ `n` is validated in the handler (not the schema) so it returns `unsupported_parameter` rather than the generic `invalid_request`. Stream requests return `501 not_implemented` until P1-T08.
 
 ---
 
@@ -302,9 +312,9 @@ docker compose up -d --build --wait gateway && curl -s localhost:8000/readyz
 - `finalize()` is idempotent (guarded by a per-request flag) and runs in a tracked background task set drained on shutdown.
 
 **Todo**
-- [ ] `src/llmgw/gateway/api/sse.py` (`encode_chunk`, `encode_error`, `encode_comment`, `DONE`), extend `api/chat.py` stream branch, extend `resilience/failover.py` with `open_stream_with_failover(...) -> CommittedStream`.
-- [ ] `src/llmgw/gateway/tasks.py` (`BackgroundTasks` registry: `spawn(coro)`, `drain(timeout)`).
-- [ ] `tests/unit/test_sse_encoder.py`, `tests/integration/test_chat_stream.py` (happy path: chunk order, usage chunk, headers, `[DONE]`; arrival-spacing test against mock `tokens_per_s=20` proves no buffering), `tests/integration/test_stream_failover.py` (mock-a `fail_next_n=1,status=500` → served by mock-b, `Fallback-Count: 1`, zero client error; mock-a `ttft_ms=5000` with `ttft_timeout=500ms` → fallback; `drop_after_chunks=3` → client gets 3 content chunks + error event + `[DONE]`, mock-b **not** called; client disconnect → mock-a stats show cancelled connection).
+- [x] `src/llmgw/gateway/api/sse.py` (`encode_chunk`, `encode_error`, `encode_comment`, `DONE`), extend `api/chat.py` stream branch, extend `resilience/failover.py` with `open_stream_with_failover(...) -> CommittedStream`.
+- [x] `src/llmgw/gateway/tasks.py` (`BackgroundTasks` registry: `spawn(coro)`, `drain(timeout)`).
+- [x] `tests/unit/test_sse_encoder.py`, `tests/integration/test_chat_stream.py` (happy path: chunk order, usage chunk, headers, `[DONE]`; arrival-spacing test against mock `tokens_per_s=20` proves no buffering), `tests/integration/test_stream_failover.py` (mock-a `fail_next_n=1,status=500` → served by mock-b, `Fallback-Count: 1`, zero client error; mock-a `ttft_ms=5000` with `ttft_timeout=500ms` → fallback; `drop_after_chunks=3` → client gets 3 content chunks + error event + `[DONE]`, mock-b **not** called; client disconnect → mock-a stats show cancelled connection).
 
 **Verify**
 ```bash
@@ -313,11 +323,19 @@ uv run pytest tests/unit/test_sse_encoder.py tests/integration/test_chat_stream.
 curl -N localhost:8000/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
   -d '{"model":"tier-fast","stream":true,"messages":[{"role":"user","content":"stream please"}]}'
 ```
-**Status:** `[ ] pending`
+**Status:** `[x] done`
 **Handoff notes**
 - Provides: `CommittedStream` abstraction (headers info + async iterator + `finalize(outcome)`), streaming failover semantic frozen per ADR-1.
 - Next tasks rely on: `FinalizeOutcome(status, prompt_tokens, completion_tokens, provider, model, error_code)` — consumed by budget reconcile (P2-T05), cache write (P2-T03/T04), telemetry (P3-T01).
-- On completion (fill): _decisions on role-chunk holdback; edge cases found:_ …
+- On completion (fill):
+  - _Files:_ `api/sse.py` (`DONE`, `encode_chunk`, `encode_comment`, `encode_error`, `completion_chunk`, `SSEResponse`), `tasks.py` (`BackgroundTasks.spawn/drain`; `drain(5.0)` at shutdown), `resilience/failover.py` (`CommittedStream`, `FailoverOrchestrator.open_stream_with_failover`, shared `_walk`), `pipeline.py` (`dispatch_stream`, `run_stream`, `_stream_body`, `_finalize_on_failure`), `api/chat.py` stream branch. Tests: `unit/test_sse_encoder.py`, `unit/test_failover_stream.py`, `integration/test_chat_stream.py`, `integration/test_stream_failover.py`, `gateway_harness.served_gateway` (real uvicorn on port 0 — httpx `ASGITransport` buffers whole responses so it cannot test streaming/disconnect), `read_sse`, `record_finalizations`, `wait_until`.
+  - _Role-chunk holdback:_ the commit point is the first upstream event with `delta.content`/`tool_calls`/`finish_reason`; upstream role-only preamble events are consumed during the pre-commit phase and dropped. Because response headers are only sent after commit, the gateway emits its own `{"role":"assistant","content":""}` chunk as the first body frame (immediately followed by the committed event), which is wire-equivalent to "re-emit with the first content chunk" and keeps the encoder stateless. Non-content upstream events after commit (e.g. usage) are never forwarded as-is.
+  - _Frames:_ role chunk → content chunks → finish chunk → usage chunk (only if `stream_options.include_usage`; gateway always asks upstream for usage) → `: gateway-cost-usd=<actual>` comment → `[DONE]`. Headers carry `X-Gateway-Cost-Usd` = reserved upper bound (`prompt estimate + max_tokens`) plus `X-Gateway-Cost-Kind: reserved`; the actual cost is only in the trailing comment. Also `Cache-Control: no-cache`, `X-Accel-Buffering: no`.
+  - _Mid-stream failure:_ HTTP 200 already sent → OpenAI-shaped error frame (`code: stream_interrupted`) + `[DONE]`, no cost comment, no failover; `CommittedStream.record_interrupted()` reports a breaker failure; finalize outcome is `status=502, error_code="stream_interrupted"` with partial usage (provider usage if any, else `estimate_tokens(streamed_text)`). A failure after the finish chunk only loses the usage tail and is not an interruption.
+  - _Cancellation/finalize:_ `SSEResponse` runs the body pump and an `http.disconnect` watcher as tasks; on disconnect it cancels the pump (whose `finally` closes the upstream via `CommittedStream.aclose()`) and always runs an optional `cleanup` callback (backstop for a body that never started). `finalize` goes through `BackgroundTasks.spawn` so it survives cancellation, and `ChatContext.finalized` makes it idempotent: exactly one outcome per request (`499 client_disconnected` on disconnect, verified with mock-a `cancelled >= 1`). Pre-response failures (budget/dispatch errors) also finalize via `_finalize_on_failure`.
+  - _Edge cases found:_ failed pre-commit upstream streams are closed before trying the next hop; all hops failing pre-token returns a plain JSON `502` (never SSE); `n != 1`/validation errors on stream requests stay JSON `400`.
+  - _Timing deviation:_ the plan's `ttft_timeout=500ms` test is expressed through the request deadline instead: mock-a `ttft_ms=5000` + `X-Request-Timeout-Ms: 2000` → hop ttft cap is 60 % (1.2 s) → fallback to mock-b. Stream hop `total` spans the whole remaining deadline (`hop_timeouts(stream=True)`).
+  - _Verify:_ pytest gate 20 passed; live `curl -N localhost:8010/...` returned `x-gateway-provider: mock-a`, `x-gateway-cache: MISS`, `x-gateway-fallback-count: 0`, `x-gateway-cost-kind: reserved`, `x-accel-buffering: no`, content chunks, `: gateway-cost-usd=0.000019`, `[DONE]` (host port 8010 because 8000 is bound by an unrelated stack).
 
 ---
 
@@ -338,9 +356,9 @@ curl -N localhost:8000/v1/chat/completions -H "Authorization: Bearer $KEY" -H 'c
   5. *Multi-replica*: two independent gateway app instances (separate `create_app()` calls, same Redis) — failures observed via instance A open the breaker for instance B.
 
 **Todo**
-- [ ] `src/llmgw/gateway/resilience/breaker.py` (`BreakerConfig`, `RedisBreaker`, `LocalBreaker`, `BreakerRegistry`), `resilience/lua/breaker_acquire.lua`, `resilience/lua/breaker_record.lua` (verbatim from §4.4/4.5 + inline comments).
-- [ ] Wire into `failover.py` (sync + stream); `api/admin.py` (`GET /admin/v1/breakers`); `gateway/metrics.py` (breaker metrics).
-- [ ] `tests/integration/test_breaker_lua.py` (transition table driven test; window expiry using short windows; concurrency of `acquire`), `tests/chaos/test_breaker_failover.py`, `tests/chaos/test_stream_failure_trips_breaker.py`, `tests/chaos/test_multi_replica_breaker.py`, `tests/chaos/test_client_errors_neutral.py`, `tests/conftest.py` additions (`two_gateways` fixture, `mock_control`, `wait_for_breaker_state(provider, state, timeout)`).
+- [x] `src/llmgw/gateway/resilience/breaker.py` (`BreakerConfig`, `RedisBreaker`, `LocalBreaker`, `BreakerRegistry`), `resilience/lua/breaker_acquire.lua`, `resilience/lua/breaker_record.lua` (verbatim from §4.4/4.5 + inline comments).
+- [x] Wire into `failover.py` (sync + stream); `api/admin.py` (`GET /admin/v1/breakers`); `gateway/metrics.py` (breaker metrics).
+- [x] `tests/integration/test_breaker_lua.py` (transition table driven test; window expiry using short windows; concurrency of `acquire`), `tests/chaos/test_breaker_failover.py`, `tests/chaos/test_stream_failure_trips_breaker.py`, `tests/chaos/test_multi_replica_breaker.py`, `tests/chaos/test_client_errors_neutral.py`, `tests/conftest.py` additions (`two_gateways` fixture, `mock_control`, `wait_for_breaker_state(provider, state, timeout)`).
 
 **Verify**
 ```bash
@@ -349,11 +367,19 @@ uv run pytest tests/integration/test_breaker_lua.py -q
 uv run pytest tests/chaos -m chaos -q
 make lint typecheck test-unit
 ```
-**Status:** `[ ] pending`
+**Status:** `[x] done`
 **Handoff notes**
 - Provides: complete Phase 1 resilience; `BreakerPort` wired; metrics registry in `gateway/metrics.py` with breaker metrics; fixtures for chaos tests reused in P2-T07 and P3-T03.
 - Next tasks rely on: `FinalizeOutcome` still stubbed for budget/cache/telemetry — Phase 2 fills those stages without touching failover code.
-- On completion (fill): _timing assumptions (cooldown/sleep) that made tests flaky or stable:_ …
+- On completion (fill):
+  - _Files:_ `resilience/breaker.py` (`BreakerConfig.from_mapping(*layers)`, `BreakerRegistry.from_providers(registry, overrides)`, `LocalBreaker`, `RedisBreaker`, `BreakerSnapshot`, key helpers), `resilience/lua/breaker_acquire.lua` + `breaker_record.lua` (§4.4/§4.5 logic verbatim, comments added; loaded with `importlib.resources` + `register_script`, shipped in the wheel — verified inside the container), `metrics.py` (`gateway_breaker_state{provider}` 0/1/2, `gateway_breaker_transitions_total{provider,from_state,to_state}`, `gateway_breaker_redis_errors_total{op}`), `GET /admin/v1/breakers` in `api/admin.py` (`{"breakers":[{provider,state,opened_at_ms,probe_until_ms,window_calls,window_failures,source,config}]}`), `main.py` (`create_app(settings, *, breaker_overrides=None)`; lifespan builds `RedisBreaker` on the shared Redis and passes it to `ChatPipeline`), `failover.py` (`CommittedStream.record_completed/record_interrupted`, `_walk` returns `was_probe`).
+  - _Config:_ defaults are the §4.5 values; a provider's `breaker:` mapping in `providers.yaml` wins over `breaker_overrides` (used by tests: `window_ms=10000, min_calls=5, failure_count=5, cooldown_ms=2000`, i.e. `CHAOS_BREAKER`), which wins over the defaults. Unknown keys raise `ValueError`.
+  - _Stream accounting (deviation from "record at commit"):_ a stream success is recorded when the stream finishes cleanly (`record_completed`), a mid-stream failure records one failure (`record_interrupted`), a client disconnect records nothing, and a **probe** stream reports "reachable" at commit (so the single lease is released promptly). Recording success at commit made every interrupted stream add one ok + one failure and tripped the *rate* rule after 3 streams instead of 5 (found by `test_stream_failure_trips_breaker`).
+  - _Redis failure:_ any `RedisError/OSError/TimeoutError` inside acquire/record/snapshot increments `gateway_breaker_redis_errors_total`, is logged, and switches to `LocalBreaker` for `retry_redis_after_s=1.0` (so a dead Redis costs one connect timeout per second, not per request). The local state is per replica and independent of Redis state; Redis state is used again afterwards.
+  - _Transition metrics_ are what *this replica observed* (`_Observer`), because `record` only returns the new state; the gauge is refreshed on each acquire/record/snapshot.
+  - _Test isolation:_ breaker keys persist in Redis DB 15, so `running_gateway`/`served_gateway` delete `cb:*` on entry (`reset_breakers=False` for the second replica of `two_gateways`). `tests/conftest.py`: `two_gateways`, `wait_for_breaker_state(gateway, provider, state, timeout, drive)` (polls `GET /admin/v1/breakers`; OPEN→HALF_OPEN→CLOSED only advances with traffic, hence `drive`), plus `mock_control` from P1-T03. Tests: `integration/test_breaker_lua.py` (transition table, rate rule, window ageing, stray results, stale probe lease, 50 concurrent `acquire` → exactly one `PROBE`, Redis-down fallback), `unit/test_breaker_local.py`, `chaos/` (`test_breaker_failover` incl. single-probe with 50 concurrent requests, `test_stream_failure_trips_breaker`, `test_multi_replica_breaker`, `test_client_errors_neutral`).
+  - _Timing assumptions (cooldown/sleep):_ no bare `sleep` in tests. Cooldown waits poll Redis `TIME` against `opened_at_ms` (no state change) or drive traffic until `CLOSED`; windows/leases use 200–300 ms values in the Lua tests. The chaos cooldown is 2 s (suite ≈ 13 s). The single-probe test makes the recovered mock-a slow (`latency_ms=800`) so the probe is still in flight while the 50 requests arrive; it relies on all 50 acquires happening well inside 800 ms. No flakiness over repeated runs (see exit-criteria runs).
+  - _Edge cases:_ a probe that hits a neutral error (401/403) reports `ok=True, was_probe=True` and closes the breaker; `400`s are returned to the client and recorded as neutral (window stays empty); when every hop is breaker-denied the client gets `503 upstream_unavailable` + `Retry-After`.
 
 ---
 

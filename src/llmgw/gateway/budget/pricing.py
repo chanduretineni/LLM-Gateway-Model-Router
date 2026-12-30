@@ -83,6 +83,10 @@ class PricingCatalog:
                 self._expires_at = self._clock() + self._ttl_s
             return self._prices
 
+    async def prices(self) -> list[ModelPrice]:
+        """Every catalog row (cached like lookups)."""
+        return list((await self._snapshot()).values())
+
     async def get(self, provider: str, model: str) -> ModelPrice:
         price = (await self._snapshot()).get((provider, model))
         if price is None:

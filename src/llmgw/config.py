@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -91,32 +92,53 @@ class Settings(BaseSettings):
 _ENV_VAR_PATTERN = re.compile(r"\$\{(\w+)(?::-(.*?))?\}")
 
 
-def expand_env_vars(text: str) -> str:
-    """Expand ${VAR:-default} or ${VAR} in string using environment variables."""
+def settings_env(settings: Settings) -> dict[str, str]:
+    """``Settings`` (env > .env > defaults) as ``UPPER_CASE`` strings for YAML expansion.
+
+    Process env wins over ``.env``-backed settings, which win over the YAML ``:-default``.
+    """
+    from_settings = {k.upper(): str(v) for k, v in settings.model_dump().items() if v is not None}
+    return {**from_settings, **os.environ}
+
+
+def expand_env_vars(text: str, env: Mapping[str, str] | None = None) -> str:
+    """Expand ${VAR:-default} or ${VAR} using ``env`` (default: the process environment)."""
+    source = os.environ if env is None else env
 
     def _replace(match: re.Match[str]) -> str:
         var_name = match.group(1)
         default_val = match.group(2) if match.group(2) is not None else ""
-        return os.environ.get(var_name, default_val)
+        return source.get(var_name, default_val)
 
     return _ENV_VAR_PATTERN.sub(_replace, text)
 
 
-def load_yaml_with_env(file_path: str | Path) -> dict[str, Any]:
+def load_yaml_with_env(
+    file_path: str | Path, env: Mapping[str, str] | None = None
+) -> dict[str, Any]:
     """Load a YAML file and expand any ${VAR:-default} environment variables."""
     path = Path(file_path)
     if not path.is_file():
         raise FileNotFoundError(f"Configuration file not found: {file_path}")
 
     raw_text = path.read_text(encoding="utf-8")
-    expanded_text = expand_env_vars(raw_text)
+    expanded_text = expand_env_vars(raw_text, env)
     data = yaml.safe_load(expanded_text)
     if not isinstance(data, dict):
         return {}
     return data
 
 
-def load_providers_yaml(config_dir: str | Path = "config") -> dict[str, Any]:
+def load_providers_yaml(
+    config_dir: str | Path = "config", env: Mapping[str, str] | None = None
+) -> dict[str, Any]:
     """Load providers configuration from providers.yaml."""
     providers_path = Path(config_dir) / "providers.yaml"
-    return load_yaml_with_env(providers_path)
+    return load_yaml_with_env(providers_path, env)
+
+
+def load_routing_yaml(
+    config_dir: str | Path = "config", env: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """Load the default tier -> fallback chain routing from routing.default.yaml."""
+    return load_yaml_with_env(Path(config_dir) / "routing.default.yaml", env)

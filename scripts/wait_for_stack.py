@@ -20,7 +20,7 @@ SERVICES: dict[str, tuple[str, ...]] = {
     "redis": ("tcp", "localhost", os.environ.get("REDIS_HOST_PORT", "6379")),
     "qdrant": ("http", "http://localhost:6333/readyz"),
     "redpanda": ("tcp", "localhost", "19092"),
-    "gateway": ("http", "http://localhost:8000/readyz"),
+    "gateway": ("http", f"http://localhost:{os.environ.get('GATEWAY_HOST_PORT', '8000')}/readyz"),
     "mock-a": ("http", f"http://localhost:{os.environ.get('MOCK_A_HOST_PORT', '9001')}/healthz"),
     "mock-b": ("http", f"http://localhost:{os.environ.get('MOCK_B_HOST_PORT', '9002')}/healthz"),
     "mock-c": ("http", f"http://localhost:{os.environ.get('MOCK_C_HOST_PORT', '9003')}/healthz"),

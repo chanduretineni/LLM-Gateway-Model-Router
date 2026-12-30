@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 from fastapi import APIRouter, Request
 from sqlalchemy.exc import IntegrityError
@@ -73,3 +74,10 @@ async def update_policy(
         snapshot = PolicySnapshot.model_validate(row)
     request.app.state.policy_store.invalidate(tenant_id)
     return snapshot
+
+
+@router.get("/breakers")
+async def list_breakers(request: Request) -> dict[str, list[dict[str, Any]]]:
+    """Per-provider circuit breaker state (shared Redis view; local view if Redis is failing)."""
+    snapshots = await request.app.state.breaker.snapshot()
+    return {"breakers": [snapshot.as_dict() for snapshot in snapshots]}
