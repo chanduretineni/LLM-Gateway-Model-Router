@@ -1,0 +1,10 @@
+# Default routing (§7.7): tier -> ordered fallback chain of `provider:model` hops.
+# Edit chains (or set a tenant's `tier_chains`) to switch to real providers with no code change.
+tiers:
+  tier-fast:
+    - mock-a:mock-fast
+    - mock-b:mock-fast
+  tier-frontier:
+    - mock-a:mock-frontier
+    - mock-b:mock-frontier
+    - mock-c:mock-frontier

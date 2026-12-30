@@ -103,8 +103,8 @@ services:
         condition: service_healthy
     restart: "no"
 
-  # ------------------------------------------------- app (profile: app)
-  # Declared now; each becomes runnable in a later task (P1-T03/T05/T07/...).
+  # ------------------------------------------------- app
+  # mock-a/b/c run by default (P1-T05); the rest keep `profiles: ["app"]` until their tasks land.
   migrate:
     <<: *app-image
     profiles: ["app"]
@@ -164,24 +164,42 @@ services:
 
   mock-a:
     <<: *app-image
-    profiles: ["app"]
     command: ["uvicorn", "llmgw.mock_llm.app:app", "--host", "0.0.0.0", "--port", "9001"]
+    environment:
+      MOCK_NAME: mock-a
     ports:
-      - "9001:9001"
+      - "${MOCK_A_HOST_PORT:-9001}:9001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9001/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 
   mock-b:
     <<: *app-image
-    profiles: ["app"]
     command: ["uvicorn", "llmgw.mock_llm.app:app", "--host", "0.0.0.0", "--port", "9002"]
+    environment:
+      MOCK_NAME: mock-b
     ports:
-      - "9002:9002"
+      - "${MOCK_B_HOST_PORT:-9002}:9002"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9002/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 
   mock-c:
     <<: *app-image
-    profiles: ["app"]
     command: ["uvicorn", "llmgw.mock_llm.app:app", "--host", "0.0.0.0", "--port", "9003"]
+    environment:
+      MOCK_NAME: mock-c
     ports:
-      - "9003:9003"
+      - "${MOCK_C_HOST_PORT:-9003}:9003"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9003/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 
 volumes:
   pgdata:

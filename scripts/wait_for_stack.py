@@ -21,9 +21,9 @@ SERVICES: dict[str, tuple[str, ...]] = {
     "qdrant": ("http", "http://localhost:6333/readyz"),
     "redpanda": ("tcp", "localhost", "19092"),
     "gateway": ("http", "http://localhost:8000/readyz"),
-    "mock-a": ("http", "http://localhost:9001/healthz"),
-    "mock-b": ("http", "http://localhost:9002/healthz"),
-    "mock-c": ("http", "http://localhost:9003/healthz"),
+    "mock-a": ("http", f"http://localhost:{os.environ.get('MOCK_A_HOST_PORT', '9001')}/healthz"),
+    "mock-b": ("http", f"http://localhost:{os.environ.get('MOCK_B_HOST_PORT', '9002')}/healthz"),
+    "mock-c": ("http", f"http://localhost:{os.environ.get('MOCK_C_HOST_PORT', '9003')}/healthz"),
 }
 
 

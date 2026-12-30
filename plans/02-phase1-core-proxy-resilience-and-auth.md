@@ -155,11 +155,11 @@ uv run pytest tests/unit/test_pricing.py tests/integration/test_schema.py -q
 - **Streaming-safety proof:** a unit test streams 5 chunks 50 ms apart through the full middleware stack and asserts arrival spacing ≥ 40 ms (no buffering).
 
 **Todo**
-- [ ] `src/llmgw/gateway/asgi/request_context.py`, `auth.py`, `access_log.py`, `errors.py` (OpenAI error envelope helper `send_error(send, status, code, message)`).
-- [ ] `src/llmgw/gateway/main.py` (`create_app()`, lifespan: engine, redis pool, `httpx` clients placeholder, `PolicyStore`; registers routers; adds middleware by wrapping the ASGI app).
-- [ ] `src/llmgw/gateway/api/health.py`, `api/admin.py`, `api/schemas.py` (error models, tenant/policy DTOs with pydantic validation of §3 CHECK ranges).
-- [ ] `src/llmgw/shared/db/repositories.py` (`TenantRepo`, `ApiKeyRepo`, `PolicyRepo`), `src/llmgw/gateway/auth_keys.py` (`generate_key()`, `hash_key(pepper, key)`).
-- [ ] `tests/unit/test_auth_middleware.py` (valid, malformed, wrong secret, revoked, suspended, admin routes with tenant key → 401/403, timing-safe compare used), `tests/unit/test_asgi_streaming_passthrough.py`, `tests/integration/test_admin_keys.py` (create tenant → key → authenticated call to `GET /v1/models` placeholder returns 200; plaintext key never retrievable again).
+- [x] `src/llmgw/gateway/asgi/request_context.py`, `auth.py`, `access_log.py`, `errors.py` (OpenAI error envelope helper `send_error(send, status, code, message)`).
+- [x] `src/llmgw/gateway/main.py` (`create_app()`, lifespan: engine, redis pool, `httpx` clients placeholder, `PolicyStore`; registers routers; adds middleware by wrapping the ASGI app).
+- [x] `src/llmgw/gateway/api/health.py`, `api/admin.py`, `api/schemas.py` (error models, tenant/policy DTOs with pydantic validation of §3 CHECK ranges).
+- [x] `src/llmgw/shared/db/repositories.py` (`TenantRepo`, `ApiKeyRepo`, `PolicyRepo`), `src/llmgw/gateway/auth_keys.py` (`generate_key()`, `hash_key(pepper, key)`).
+- [x] `tests/unit/test_auth_middleware.py` (valid, malformed, wrong secret, revoked, suspended, admin routes with tenant key → 401/403, timing-safe compare used), `tests/unit/test_asgi_streaming_passthrough.py`, `tests/integration/test_admin_keys.py` (create tenant → key → authenticated call to `GET /v1/models` placeholder returns 200; plaintext key never retrievable again).
 
 **Verify**
 ```bash
@@ -167,11 +167,24 @@ make infra-up && uv run alembic upgrade head
 uv run pytest tests/unit/test_auth_middleware.py tests/unit/test_asgi_streaming_passthrough.py tests/integration/test_admin_keys.py -q
 make lint typecheck
 ```
-**Status:** `[ ] pending`
+**Status:** `[x] done`
 **Handoff notes**
 - Provides: `TenantContext`, `PolicyStore.get(tenant_id)`, error-envelope helper, app factory with lifespan resources on `app.state`.
 - Next tasks rely on: `request.state.tenant`, `request.state.request_id`; log context vars set per request.
-- On completion (fill): _key format deviations; cache TTLs actually used:_ …
+- On completion:
+  - _Key format:_ `llmgw_<key_id>_<secret>` with `key_id = secrets.token_hex(6)` (12 hex chars, never contains `_`, so the first `_` after the prefix splits id from secret) and `secret = secrets.token_urlsafe(32)` (43 chars `[A-Za-z0-9_-]`). `parse_key_id` accepts `key_id` `[A-Za-z0-9]{8,32}` and secret `[A-Za-z0-9_-]{16,128}`; malformed tokens are rejected with 401 **without** a DB lookup. `key_hash = HMAC-SHA256(API_KEY_PEPPER, full_key)`; verified with `hmac.compare_digest`. Admin key is also compared with `hmac.compare_digest`.
+  - _Cache TTLs used:_ key verification **30 s positive / 5 s negative** (`llmgw.shared.ttl_cache.TTLCache`, max 10 000 entries each, keyed by the key's HMAC — never the plaintext). `PolicyStore` **15 s TTL + stale-if-error** (a loader failure serves the expired entry and logs `policy_store_stale_served`; with no entry the error propagates → 503 `policy_unavailable`). The cached identity includes tenant `status`, so suspension takes effect within ≤30 s; revocation ≤30 s (as documented in §3). A policy `PUT` invalidates the local `PolicyStore` entry immediately (other replicas converge within 15 s).
+  - _Request state contract:_ `scope["state"]` (== `request.state`) carries `request_id`, `client_request_id` (or `None`), `start_time` (`perf_counter`), and, on `/v1/*`, `tenant` (`TenantContext(id, slug, policy)`; `policy` is the frozen pydantic `PolicySnapshot` in `llmgw/gateway/tenancy.py`). structlog context (`request_id`, `tenant_id`) is bound by the middleware and cleared when the request ends. `/admin/*` requests carry no tenant.
+  - _Deviation — wrapping mechanism:_ `create_app()` returns a `GatewayApp` (a `FastAPI` subclass) whose `build_middleware_stack()` wraps the whole Starlette stack with `RequestContext → Auth → AccessLog` (pure ASGI, outermost = RequestContext), so even 500s from `ServerErrorMiddleware` carry `X-Request-Id`. `app.state`/`LifespanManager`/`--factory` all keep working.
+  - _Deviation — where `PolicyStore`/`Authenticator` are built:_ the middleware stack is built before lifespan runs, so `app.state.policy_store` and `app.state.authenticator` are created eagerly in `create_app()` and resolve `app.state.session_factory` lazily per call; the lifespan owns `engine`, `session_factory`, `redis` (`redis.asyncio`), `health_client` (the httpx placeholder; provider clients arrive with P1-T05's registry), and calls `configure_logging`.
+  - _Rejections:_ tenant key / no key / wrong key on `/admin/*` → **401** `invalid_api_key` (not 403); admin key on `/v1/*` → 401; suspended tenant → 403 `tenant_suspended`; DB failure while verifying → 503 `auth_unavailable`; policy unavailable → 503 `policy_unavailable`. Auth rejections are logged as `auth_rejected` (status + code only) because AccessLog sits inside Auth. Unknown paths pass through to the router (404 in OpenAI envelope). `redoc_url` is disabled; `/docs` and `/openapi.json` are public.
+  - _Errors:_ `asgi/errors.py` provides `send_error(send, status, code, message, *, error_type, param, headers)`, `GatewayHTTPError` (raise from routers) and `register_exception_handlers(app)`; FastAPI validation errors become **400** `invalid_request` (OpenAI-shaped, `param` = field path, no input echoed), 404/405 → `not_found`/`method_not_allowed`.
+  - _Admin API:_ `POST /admin/v1/tenants` (201; duplicate slug → 409 `tenant_exists`; slug `^[a-z0-9][a-z0-9-]{1,62}$`), `POST /admin/v1/tenants/{id}/api-keys` (201; plaintext `api_key` returned **once**; 404 `tenant_not_found`), `PUT /admin/v1/tenants/{id}/policy` is a **partial update** (only fields present in the body change; explicit `null` is accepted only for `daily_budget_micro_usd`/`monthly_budget_micro_usd`/`rpm_limit`; unknown fields rejected; ranges mirror the §3 CHECKs plus `>0`/`>=1` sanity bounds on deadline/ttl/epoch/rpm/token cap). There is no GET/list/revoke/suspend admin endpoint in this task.
+  - _Health:_ `/healthz` → `{"status":"ok"}`; `/readyz` → `{"status":"ok|degraded|unavailable","checks":{postgres,redis,qdrant,kafka}}` with 2 s per check; Postgres = `SELECT 1`, Redis = `PING`, Qdrant = `GET {QDRANT_URL}/readyz`, Kafka = TCP connect to the first `KAFKA_BOOTSTRAP_SERVERS` entry. 503 only if Postgres/Redis fail; Qdrant/Kafka down → `degraded` + 200.
+  - _Placeholder:_ `api/models.py` serves `GET /v1/models` → `{"object":"list","data":[]}`; P1-T07 replaces it with the real listing.
+  - _Extra files:_ `src/llmgw/gateway/tenancy.py` (`PolicySnapshot`, `TenantContext`, `PolicyStore`, `db_policy_loader`), `src/llmgw/shared/ttl_cache.py`, `tests/unit/helpers.py` (fakes), `tests/conftest.py::test_redis_url` (configured `REDIS_URL` with DB 15).
+  - _Test notes:_ the streaming-safety test drives the full stack with a recording ASGI `send` (httpx's `ASGITransport` buffers whole bodies, so it cannot measure arrival spacing); its `receive` blocks after delivering the request (like a real server) because Starlette's `StreamingResponse` listens for disconnect.
+  - _Verified with_ `POSTGRES_HOST_PORT=5434 REDIS_HOST_PORT=6381` + matching `DATABASE_URL`/`REDIS_URL`.
 
 ---
 
@@ -185,11 +198,11 @@ make lint typecheck
 - Three mock processes on 9001/9002/9003 via compose (`MOCK_NAME` env sets `x-mock-provider` header and stats).
 
 **Todo**
-- [ ] `src/llmgw/gateway/providers/base.py`, `errors.py`, `registry.py` (builds adapters from `config/providers.yaml`; skips providers whose key env is missing; owns httpx clients, closes on shutdown).
-- [ ] `src/llmgw/gateway/providers/openai_compat.py`, `ollama.py` (thin: no auth header, `base_url` default).
-- [ ] `src/llmgw/mock_llm/app.py`, `faults.py`, `content.py`; compose: `mock-a`, `mock-b`, `mock-c` (`command: uvicorn llmgw.mock_llm.app:app --host 0.0.0.0 --port 900x`), drop their `app` profile.
-- [ ] `config/providers.yaml`, `config/routing.default.yaml` (§7.7).
-- [ ] `tests/unit/test_mock_llm.py` (determinism, fault-rate determinism with seed, drop-after-N), `tests/unit/test_openai_compat_adapter.py` (respx: 200 JSON, 429 w/ Retry-After, 500, 401, 400, SSE happy path, truncated stream), `tests/integration/test_adapter_against_mock.py` (real HTTP to `mock-a`: streaming + `drop_after_chunks` → `StreamInterruptedError`; hang → `TTFTTimeoutError` when caller applies `asyncio.wait_for`).
+- [x] `src/llmgw/gateway/providers/base.py`, `errors.py`, `registry.py` (builds adapters from `config/providers.yaml`; skips providers whose key env is missing; owns httpx clients, closes on shutdown).
+- [x] `src/llmgw/gateway/providers/openai_compat.py`, `ollama.py` (thin: no auth header, `base_url` default).
+- [x] `src/llmgw/mock_llm/app.py`, `faults.py`, `content.py`; compose: `mock-a`, `mock-b`, `mock-c` (`command: uvicorn llmgw.mock_llm.app:app --host 0.0.0.0 --port 900x`), drop their `app` profile.
+- [x] `config/providers.yaml`, `config/routing.default.yaml` (§7.7).
+- [x] `tests/unit/test_mock_llm.py` (determinism, fault-rate determinism with seed, drop-after-N), `tests/unit/test_openai_compat_adapter.py` (respx: 200 JSON, 429 w/ Retry-After, 500, 401, 400, SSE happy path, truncated stream), `tests/integration/test_adapter_against_mock.py` (real HTTP to `mock-a`: streaming + `drop_after_chunks` → `StreamInterruptedError`; hang → `TTFTTimeoutError` when caller applies `asyncio.wait_for`).
 
 **Verify**
 ```bash
@@ -198,11 +211,22 @@ curl -s localhost:9001/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model":"mock-fast","messages":[{"role":"user","content":"hello"}]}'   # deterministic JSON
 uv run pytest tests/unit/test_mock_llm.py tests/unit/test_openai_compat_adapter.py tests/integration/test_adapter_against_mock.py -q
 ```
-**Status:** `[ ] pending`
+**Status:** `[x] done`
 **Handoff notes**
 - Provides: `ProviderRegistry.get(name)`, `adapter.complete()` / `adapter.open_stream()` (returns after response headers; yields `StreamEvent`), error taxonomy flags, mock control plane used by every chaos test (`tests/conftest.py` gets a `mock_control(provider)` fixture here).
 - Next tasks rely on: deterministic token counting `ceil(len(text)/4)` shared by mock and gateway estimator (single function in `llmgw.shared.tokens`, create it here).
-- On completion (fill): …
+- On completion:
+  - _Deviation — mock host ports:_ on this machine host ports **9001 and 9002 are held by an unrelated stack** (MinIO console, ClickHouse), so the mocks could not bind them. Compose now maps `${MOCK_A_HOST_PORT:-9001}:9001`, `${MOCK_B_HOST_PORT:-9002}:9002`, `${MOCK_C_HOST_PORT:-9003}:9003` (same pattern as `POSTGRES_HOST_PORT`/`REDIS_HOST_PORT`; container ports and the in-compose URLs `mock-a:9001` etc. are unchanged; `.env.example` and `scripts/wait_for_stack.py` know the new vars). Defaults remain 9001/9002/9003. Verification ran with `MOCK_{A,B,C}_HOST_PORT=9011/9012/9013` and `MOCK_{A,B,C}_URL=http://localhost:901x/v1` (tests read the mock URLs from `Settings`), so the Verify `curl` hit `localhost:9011`.
+  - _Compose:_ `profiles: ["app"]` dropped from `mock-a/b/c`; each got `MOCK_NAME` and a python-`urllib` `/healthz` healthcheck (so `--wait` waits for readiness). `docker compose up -d --build --wait mock-a mock-b mock-c` builds the image (full Dockerfile runtime image, first real build of it) and all three go healthy. `migrate`/`gateway`/`telemetry-consumer` still carry the `app` profile.
+  - _Adapter contract (`providers/base.py`):_ `HopTimeouts(connect, ttft, read_idle, total)` in **seconds**; `UpstreamRequest` (frozen dataclass of the §7.3 subset incl. `tools`, `tool_choice`, `user`), `UpstreamResult(text, finish_reason, usage, raw_model, tool_calls)`, `StreamEvent(delta, finish_reason, usage, tool_calls)` (role-only preamble = `delta==""`, no finish), `Usage(prompt_tokens, completion_tokens)`, `UpstreamStream` (async iterator + idempotent `aclose()` that closes the upstream response). `ProviderAdapter` has class attrs `provider_type` and `supports_tools`, `complete(request, timeouts)` and `open_stream(request, timeouts)`; adapters raise only `ProviderError` subclasses. Callers **must** `aclose()` a stream they stop consuming (cancel upstream).
+  - _Timeout semantics:_ connect budget → httpx connect/write/pool; `ttft` → httpx read timeout while waiting for headers **and** the deadline (measured from request start) for the first *content* event (a role-only preamble does not satisfy it) → `TTFTTimeoutError`; after the first token each read is bounded by `read_idle` and the whole hop by `total` → `StreamInterruptedError`. For non-stream calls `ttft` bounds waiting for the response and `total` wraps the call (both → `TTFTTimeoutError`). A caller applying its own `asyncio.wait_for` simply sees `TimeoutError` and cancels cleanly (tested).
+  - _Error taxonomy (`providers/errors.py`):_ `ConnectTimeoutError`, `TTFTTimeoutError`, `UpstreamNetworkError` (added: refused/reset/other transport errors; counts + fallback), `UpstreamStatusError(status, retry_after)` (429, 408, ≥500, and malformed 2xx → 502; counts + fallback), `StreamInterruptedError` (counts + fallback; the orchestrator must not fall back once committed), `ClientRequestError(status, detail, code)` (other 4xx incl. 404/422; neutral, **no** fallback; `detail` = upstream `error.message` truncated to 500 chars — never in `str(exc)`), `UnsupportedFeatureError(detail)` (subclass of `ClientRequestError`, status 400, code `unsupported_feature`; defined now for P1-T06), `ProviderAuthError(status)` (401/403; fallback allowed, breaker-neutral). `counts_toward_breaker`/`fallback_allowed` are `ClassVar[bool]` on every class. Note: upstream 404 (e.g. unknown model at one provider) is treated as a non-fallback client error.
+  - _OpenAI-compat adapter:_ sends `stream_options.include_usage=true` on every stream; a stream is complete iff `[DONE]` or a `finish_reason` was seen, otherwise `StreamInterruptedError`; an `{"error":…}` data chunk mid-stream → `StreamInterruptedError`. `tool_calls` (non-stream message and stream deltas) are passed through. `OllamaAdapter` = same class with no auth header and default `http://localhost:11434/v1`.
+  - _Registry (`providers/registry.py`):_ `build_registry(config, *, get_secret=os.environ.get, client_factory=default_client)`; `settings_secret_getter(Settings)` resolves `api_key_env` from process env then `.env`-backed `Settings`. API: `get(name)`, `spec(name)` (`ProviderSpec` with `HopTimeouts` and the raw YAML entry — P1-T09 reads breaker settings from `spec.raw`), `names()`, `in`, `skipped` (reason per skipped provider), `await aclose()`. One pooled `httpx.AsyncClient` per provider (`max_connections=200`, `max_keepalive_connections=50`, `http2=False`). Types registered: `openai_compat`, `ollama` (P1-T06 adds `anthropic`, `gemini` via `ADAPTER_FACTORIES`). Activity check happens **before** type validation, so inactive `anthropic`/`gemini` entries are harmless until P1-T06.
+  - _Config:_ `config/providers.yaml` is §7.7 verbatim plus a top-level `defaults.timeouts` (`connect_s 2.0, ttft_s 10.0, read_idle_s 30.0, total_s 60.0`; overridable per provider via `timeouts:`); `ollama` stays `type: openai_compat` as in §7.7. `config/routing.default.yaml` holds `tiers:` with the §7.7 chains.
+  - _Mock server (`mock_llm`):_ deterministic text from `sha256(last user message)` over a 64-word vocabulary (8–32 words; `fixed_completion_tokens=n` ⇒ exactly `n` tokens), fixed `created`, id `chatcmpl-mock-<hash16>`; usage via `llmgw.shared.tokens` (`estimate_tokens`, `estimate_prompt_tokens`). Fault decision for request *i* (counter reset by `/__faults/reset`) = `int(sha256(f"{seed}:{i}").hexdigest(),16) % 10_000 < round(rate*10_000)`. `PUT /__faults` **replaces** the config (defaults: `mode none`, `rate 1.0`, `status 500`, `tokens_per_s 200`, `drop_after_chunks 3`, `seed 1`; `status` ∈ 400–599; `tokens_per_s 0` = unpaced). `fail_next_n` forces the next N requests to fail with `status` regardless of mode (visible countdown in `GET /__faults`). Modes: `error` (OpenAI envelope; `Retry-After` for 429/503), `timeout` (hangs ≤300 s before any byte), `latency` (`latency_ms`+deterministic jitter, only for rate-selected requests), `stream_drop` (after `drop_after_chunks` content chunks the handler raises so uvicorn closes the socket **without** a terminating chunk). `ttft_ms` and `tokens_per_s` apply in every mode and `ttft_ms` delays the response *headers*. `GET /__stats` → `{name, requests, completed, errors, hangs, dropped, cancelled}` (`cancelled` increments when a stream generator is closed/cancelled before finishing, e.g. client disconnect mid-stream). `MOCK_NAME` sets `x-mock-provider`.
+  - _Fixture:_ `tests/conftest.py::mock_control` is a factory fixture — `mock_control("mock-a")` returns a `MockControl` (`await set_faults(**cfg)`, `reset()`, `stats()`, `.v1_url`, `.base_url`); mock URLs come from `Settings` (`MOCK_{A,B,C}_URL`); every touched mock is reset on teardown.
+  - _Extra files:_ `providers/_http.py` (timeout mapping, status classification, `StreamTimer`, SSE reader), `tests/unit/test_provider_registry.py`.
 
 ---
 
@@ -215,19 +239,23 @@ uv run pytest tests/unit/test_mock_llm.py tests/unit/test_openai_compat_adapter.
 - Contract fixtures are **recorded-shape fixtures committed to the repo** (hand-authored from official docs; no live calls in CI). An optional manual script is allowed but never run in CI.
 
 **Todo**
-- [ ] `src/llmgw/gateway/providers/anthropic.py`, `gemini.py`; register types in `registry.py`.
-- [ ] `tests/fixtures/anthropic/{message.json,stream.sse,error_429.json}`, `tests/fixtures/gemini/{generate.json,stream.sse,error_503.json}`.
-- [ ] `tests/unit/test_anthropic_adapter.py`, `tests/unit/test_gemini_adapter.py` (request body mapping golden tests; stream → `StreamEvent` golden; usage mapping; unsupported tools; error mapping).
+- [x] `src/llmgw/gateway/providers/anthropic.py`, `gemini.py`; register types in `registry.py`.
+- [x] `tests/fixtures/anthropic/{message.json,stream.sse,error_429.json}`, `tests/fixtures/gemini/{generate.json,stream.sse,error_503.json}`.
+- [x] `tests/unit/test_anthropic_adapter.py`, `tests/unit/test_gemini_adapter.py` (request body mapping golden tests; stream → `StreamEvent` golden; usage mapping; unsupported tools; error mapping).
 
 **Verify**
 ```bash
 uv run pytest tests/unit/test_anthropic_adapter.py tests/unit/test_gemini_adapter.py -q
 make lint typecheck
 ```
-**Status:** `[ ] pending`
+**Status:** `[x] done`
 **Handoff notes**
 - Provides: all five provider types behind one interface; capability flag `supports_tools` on each adapter (router filters on it in P2-T01).
-- On completion (fill): _API details that differed from docs in §…:_ …
+- On completion:
+  - _Files:_ `providers/anthropic.py`, `providers/gemini.py`, shared `providers/_messages.py` (`reject_tools`, `split_system`: system/developer messages → one system string joined by blank line; text-only content parts; any `tools`, `tool_calls` or `role: "tool"` → `UnsupportedFeatureError`, raised *before* any network call from `complete` and `open_stream`). Both registered in `ADAPTER_FACTORIES`; `supports_tools = False` (`ClassVar`) on both, `True` on `openai_compat`/`ollama`.
+  - _Anthropic (checked against the current streaming docs):_ `POST {base}/v1/messages`, headers `x-api-key` + `anthropic-version: 2023-06-01` (docs' examples now show a newer date; `2023-06-01` is still the stable default, constant `ANTHROPIC_VERSION`). `max_tokens` defaults to `DEFAULT_MAX_TOKENS = 4096` when the request has none (the orchestrator in P1-T07 may pass a tenant cap instead). `stop → stop_sequences`, `user → metadata.user_id`; `seed`/`response_format` are dropped (unsupported). Stream events are keyed on the JSON `type` (`iter_sse_data` ignores `event:` lines); `ping`, `content_block_start/stop` and non-text deltas are ignored. **Docs differ from the plan sketch:** `message_delta` may occur more than once, its `usage` is *cumulative* and can be absent, so the adapter accumulates and emits **one** terminal `StreamEvent(finish_reason, usage)` at `message_stop` (input tokens from `message_start`, output from the last `message_delta`). A stream that ends without `message_stop`, or an `error` event, → `StreamInterruptedError`. Finish map: `end_turn/stop_sequence→stop`, `max_tokens→length`, `tool_use→tool_calls`, `refusal→content_filter`, unknown→`stop`. HTTP 529 (overloaded) is classified by `error_for_status` as `UpstreamStatusError` (≥500).
+  - _Gemini (checked against the current API reference):_ `POST {base}/v1beta/models/{model}:generateContent` and `:streamGenerateContent?alt=sse`; `x-goog-api-key`; roles `user`/`model`; `systemInstruction`; `generationConfig` only emitted if non-empty. Each SSE `data:` is a full `GenerateContentResponse`; the chunk with `finishReason` ends the stream (no `[DONE]`), carrying that chunk's text plus the latest `usageMetadata`. Usage = `promptTokenCount` / `candidatesTokenCount` (thought tokens are **not** counted as completion). `finishReason` enum is much larger than the plan's three: `SAFETY/RECITATION/BLOCKLIST/PROHIBITED_CONTENT/SPII→content_filter`, `MAX_TOKENS→length`, everything else → `stop`. A response with no candidates but `promptFeedback.blockReason` → empty text, `content_filter`. Stream without a `finishReason` or with an `error` chunk → `StreamInterruptedError`. `seed`/`response_format` are dropped.
+  - _Tests/fixtures:_ hand-authored recorded-shape fixtures only; no live calls. `tests/unit/test_provider_registry.py` gained a case proving both types activate with keys.
 
 ---
 
