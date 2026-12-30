@@ -25,6 +25,8 @@ from llmgw.gateway.asgi.auth import Authenticator
 from llmgw.gateway.asgi.errors import register_exception_handlers
 from llmgw.gateway.auth_keys import db_key_lookup
 from llmgw.gateway.budget.pricing import PricingCatalog, db_price_loader
+from llmgw.gateway.cache.exact import ExactCache
+from llmgw.gateway.cache.replay import ReplayBuilder
 from llmgw.gateway.pipeline import ChatPipeline
 from llmgw.gateway.providers.registry import build_registry, settings_secret_getter
 from llmgw.gateway.resilience.breaker import BreakerRegistry, RedisBreaker
@@ -82,6 +84,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         pricing=PricingCatalog(db_price_loader(app.state.session_factory)),
         tasks=tasks,
         breaker=breaker,
+        exact_cache=ExactCache(app.state.redis),
+        replay=ReplayBuilder(settings.cache_replay_delay_ms),
     )
     logger.info("gateway_started", providers=registry.names(), skipped=registry.skipped)
     try:

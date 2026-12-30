@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
@@ -31,7 +31,11 @@ from llmgw.gateway.api.sse import (
 )
 from llmgw.gateway.asgi.errors import GatewayHTTPError
 from llmgw.gateway.budget.pricing import PricingCatalog, UnknownModelError
-from llmgw.gateway.metrics import ROUTE_COMPLEXITY_SCORE
+from llmgw.gateway.cache.exact import CacheEntryV1, ExactCache
+from llmgw.gateway.cache.keys import canonical_request_hash, exact_cache_key
+from llmgw.gateway.cache.replay import ReplayBuilder
+from llmgw.gateway.cache.safety import BypassReason, decide
+from llmgw.gateway.metrics import CACHE_REQUESTS, ROUTE_COMPLEXITY_SCORE
 from llmgw.gateway.providers.base import UpstreamRequest, UpstreamResult
 from llmgw.gateway.providers.base import Usage as UpstreamUsage
 from llmgw.gateway.providers.errors import ProviderError
@@ -64,8 +68,13 @@ class ChatContext:
     request_id: str
     deadline: RequestDeadline
     upstream: UpstreamRequest
+    headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    guardrail_flags: frozenset[str] = frozenset()  # set by the guardrails stage (P2-T06)
+    started: float = field(default_factory=time.monotonic, repr=False)
     plan: RoutePlan | None = None
     cache_status: str = "MISS"  # §7.4: bypasses also report MISS on the wire
+    cache_bypass_reason: BypassReason | None = None  # for metrics / the usage event
+    cache_key: str | None = None  # set only when this request may read and write the cache
     finalized: bool = field(default=False, repr=False)
 
 
@@ -83,6 +92,8 @@ class FinalizeOutcome:
     provider: str | None = None
     model: str | None = None
     error_code: str | None = None
+    saved_micro_usd: int = 0  # cache hits: what the origin response cost
+    cache_entry: CacheEntryV1 | None = None  # complete ``stop`` response of an eligible request
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,12 +130,16 @@ class ChatPipeline:
         pricing: PricingCatalog,
         breaker: BreakerPort = NOOP_BREAKER,
         tasks: BackgroundTasks | None = None,
+        exact_cache: ExactCache | None = None,
+        replay: ReplayBuilder | None = None,
     ) -> None:
         self.router = router
         self.orchestrator = orchestrator
         self.pricing = pricing
         self.breaker = breaker
         self.tasks = tasks or BackgroundTasks()
+        self.exact_cache = exact_cache
+        self.replay = replay or ReplayBuilder()
 
     # ------------------------------------------------------------------ stage slots
 
@@ -142,9 +157,119 @@ class ChatPipeline:
         if ctx.plan.complexity is not None:
             ROUTE_COMPLEXITY_SCORE.observe(ctx.plan.complexity.score)
 
-    async def cache_lookup(self, ctx: ChatContext) -> SyncReply | None:
-        """Exact + semantic cache (P2-T03/T04). Always a miss in Phase 1."""
-        return None
+    async def cache_lookup(self, ctx: ChatContext) -> CacheEntryV1 | None:
+        """Exact cache (P2-T03; the semantic tier follows in P2-T04). A hit sets ``EXACT_HIT``.
+
+        Bypassed requests neither read nor write; a backend failure is just a miss.
+        """
+        if self.exact_cache is None or ctx.plan is None:
+            return None
+        decision = decide(
+            ctx.request, ctx.headers, ctx.tenant.policy, ctx.plan, ctx.guardrail_flags
+        )
+        if decision.bypass_reason is not None:
+            ctx.cache_bypass_reason = decision.bypass_reason
+            CACHE_REQUESTS.labels(result="bypass").inc()
+            return None
+        ctx.cache_key = exact_cache_key(
+            ctx.tenant.id,
+            ctx.plan.policy_hash,
+            canonical_request_hash(ctx.upstream, ctx.plan.chain[0].model),
+        )
+        entry = await self.exact_cache.get(ctx.cache_key)
+        if entry is None:
+            CACHE_REQUESTS.labels(result="miss").inc()
+            return None
+        ctx.cache_status = "EXACT_HIT"
+        CACHE_REQUESTS.labels(result="exact_hit").inc()
+        return entry
+
+    async def _hit_headers(self, ctx: ChatContext, entry: CacheEntryV1) -> dict[str, str]:
+        return build_gateway_headers(
+            provider="cache",
+            model=entry.model,
+            cache=ctx.cache_status,
+            fallback_count=0,
+            cost_micro_usd=0,
+            ttft_ms=int((time.monotonic() - ctx.started) * 1000),
+        )
+
+    async def _saved_micro(self, entry: CacheEntryV1) -> int:
+        """What the origin response cost: price(origin model) x cached tokens."""
+        return await self.cost_micro(
+            entry.provider,
+            entry.model,
+            UpstreamUsage(entry.prompt_tokens, entry.completion_tokens),
+        )
+
+    @staticmethod
+    def _hit_outcome(
+        entry: CacheEntryV1, saved_micro_usd: int, *, disconnected: bool = False
+    ) -> FinalizeOutcome:
+        """Event tokens stay 0 (only real upstream tokens count); the origin cost is the saving."""
+        return FinalizeOutcome(
+            status=499 if disconnected else 200,
+            provider="cache",
+            model=entry.model,
+            error_code="client_disconnected" if disconnected else None,
+            saved_micro_usd=0 if disconnected else saved_micro_usd,
+        )
+
+    @staticmethod
+    def _cache_entry(
+        ctx: ChatContext,
+        *,
+        text: str,
+        finish_reason: str | None,
+        usage: UpstreamUsage,
+        provider: str,
+        model: str,
+    ) -> CacheEntryV1 | None:
+        """Only complete ``stop`` responses of cache-eligible requests are stored."""
+        if ctx.cache_key is None or finish_reason != "stop":
+            return None
+        return CacheEntryV1(
+            text=text,
+            finish_reason=finish_reason,
+            prompt_tokens=usage.prompt_tokens,
+            completion_tokens=usage.completion_tokens,
+            provider=provider,
+            model=model,
+            created_at=int(time.time()),
+        )
+
+    async def replay_sync(self, ctx: ChatContext, entry: CacheEntryV1) -> SyncReply:
+        body = self.replay.json_body(
+            entry, f"chatcmpl-{ctx.request_id.removeprefix('req_')}", int(time.time())
+        )
+        reply = SyncReply(body=body, headers=await self._hit_headers(ctx, entry))
+        await self.finalize(ctx, self._hit_outcome(entry, await self._saved_micro(entry)))
+        return reply
+
+    async def replay_stream(self, ctx: ChatContext, entry: CacheEntryV1) -> SSEResponse:
+        headers = await self._hit_headers(ctx, entry)
+        saved = await self._saved_micro(entry)
+
+        async def body() -> AsyncIterator[bytes]:
+            outcome = self._hit_outcome(entry, saved)
+            try:
+                async for chunk in self.replay.sse(
+                    entry,
+                    f"chatcmpl-{ctx.request_id.removeprefix('req_')}",
+                    int(time.time()),
+                    include_usage=ctx.request.include_usage,
+                ):
+                    yield chunk
+            except (asyncio.CancelledError, GeneratorExit):
+                outcome = self._hit_outcome(entry, saved, disconnected=True)
+                raise
+            finally:
+                self.tasks.spawn(self.finalize(ctx, outcome))
+
+        async def cleanup() -> None:  # a body that never started; no-op after the normal path
+            self.tasks.spawn(self.finalize(ctx, self._hit_outcome(entry, saved, disconnected=True)))
+
+        return SSEResponse(body(), headers, cleanup)
 
     async def budget_reserve(self, ctx: ChatContext) -> None:
         """RPM guard + atomic USD reservation (P2-T05). No-op in Phase 1."""
@@ -162,9 +287,10 @@ class ChatPipeline:
         )
 
     async def finalize(self, ctx: ChatContext, outcome: FinalizeOutcome) -> None:
-        """Reconcile budget, write cache, emit telemetry (stubs until Phase 2/3).
+        """Reconcile budget (P2-T05), write the cache, emit telemetry (P3-T01 stub).
 
-        Idempotent: exactly the first call per request has an effect.
+        Idempotent: exactly the first call per request has an effect. The cache write is a
+        tracked background task, so it never sits on the response path.
         """
         if ctx.finalized:
             return
@@ -178,7 +304,19 @@ class ChatPipeline:
             completion_tokens=outcome.completion_tokens,
             error_code=outcome.error_code,
             route=ctx.plan.reason if ctx.plan else None,
+            cache=ctx.cache_status,
         )
+        if (
+            outcome.status == 200
+            and outcome.cache_entry is not None
+            and ctx.cache_key is not None
+            and self.exact_cache is not None
+        ):
+            self.tasks.spawn(
+                self.exact_cache.set(
+                    ctx.cache_key, outcome.cache_entry, ctx.tenant.policy.cache_ttl_s
+                )
+            )
 
     @asynccontextmanager
     async def _finalize_on_failure(self, ctx: ChatContext) -> AsyncIterator[None]:
@@ -199,10 +337,11 @@ class ChatPipeline:
             await self.guardrails(ctx)
             await self.route(ctx)
             cached = await self.cache_lookup(ctx)
-            if cached is not None:
-                return cached
-            await self.budget_reserve(ctx)
-            outcome = await self.dispatch_sync(ctx)
+            if cached is None:
+                await self.budget_reserve(ctx)
+                outcome = await self.dispatch_sync(ctx)
+        if cached is not None:
+            return await self.replay_sync(ctx, cached)
 
         usage = self.usage_of(ctx, outcome.result)
         cost = await self.cost_micro(outcome.hop.provider, outcome.hop.model, usage)
@@ -215,6 +354,16 @@ class ChatPipeline:
                 completion_tokens=usage.completion_tokens,
                 provider=outcome.hop.provider,
                 model=outcome.hop.model,
+                cache_entry=None
+                if outcome.result.tool_calls
+                else self._cache_entry(
+                    ctx,
+                    text=outcome.result.text,
+                    finish_reason=outcome.result.finish_reason,
+                    usage=usage,
+                    provider=outcome.hop.provider,
+                    model=outcome.hop.model,
+                ),
             ),
         )
         return reply
@@ -278,8 +427,12 @@ class ChatPipeline:
         async with self._finalize_on_failure(ctx):
             await self.guardrails(ctx)
             await self.route(ctx)
-            await self.budget_reserve(ctx)
-            committed = await self.dispatch_stream(ctx)
+            cached = await self.cache_lookup(ctx)
+            if cached is None:
+                await self.budget_reserve(ctx)
+                committed = await self.dispatch_stream(ctx)
+        if cached is not None:
+            return await self.replay_stream(ctx, cached)
 
         hop = committed.hop
         prompt_estimate = estimate_prompt_tokens(ctx.upstream.messages)
@@ -338,6 +491,7 @@ class ChatPipeline:
         streamed: list[str] = []
         upstream_usage: UpstreamUsage | None = None
         finish_seen = False
+        finish_reason: str | None = None
         failure: ProviderError | None = None
         status, error_code = 200, None
         try:
@@ -356,6 +510,7 @@ class ChatPipeline:
                         yield frame(delta)
                     if event.finish_reason:
                         finish_seen = True
+                        finish_reason = event.finish_reason
                         yield frame({}, event.finish_reason)
             except ProviderError as exc:
                 # After the finish chunk the answer is complete; only the usage tail is lost.
@@ -411,6 +566,16 @@ class ChatPipeline:
                         provider=hop.provider,
                         model=hop.model,
                         error_code=error_code,
+                        cache_entry=self._cache_entry(
+                            ctx,
+                            text="".join(streamed),
+                            finish_reason=finish_reason,
+                            usage=final_usage,
+                            provider=hop.provider,
+                            model=hop.model,
+                        )
+                        if status == 200 and failure is None
+                        else None,
                     ),
                 )
             )

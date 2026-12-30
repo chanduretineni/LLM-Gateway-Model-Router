@@ -12,6 +12,7 @@ from llmgw.gateway.api.schemas import (
     ApiKeyCreate,
     ApiKeyCreated,
     ChatCompletionRequest,
+    DryRunCacheEligibility,
     DryRunComplexity,
     DryRunHop,
     DryRunRequest,
@@ -22,6 +23,7 @@ from llmgw.gateway.api.schemas import (
 )
 from llmgw.gateway.asgi.errors import GatewayHTTPError
 from llmgw.gateway.auth_keys import generate_key, hash_key
+from llmgw.gateway.cache.safety import decide
 from llmgw.gateway.pipeline import ChatPipeline, build_upstream_request
 from llmgw.gateway.routing.policy import TenantPolicy
 from llmgw.gateway.tenancy import PolicyNotFoundError, TenantContext
@@ -87,7 +89,8 @@ async def route_dry_run(body: DryRunRequest, request: Request) -> DryRunResponse
     """Explain a routing decision without side effects.
 
     Reads only the tenant policy and model catalog (Postgres) and the breaker state (``peek``);
-    no cache, budget, upstream call, Redis write or usage event.
+    no cache read/write, budget, upstream call, Redis write or usage event (the cache decision
+    is a pure function of the request and policy).
     """
     state = request.app.state
     try:
@@ -116,6 +119,7 @@ async def route_dry_run(body: DryRunRequest, request: Request) -> DryRunResponse
         )
         for c in plan.chain
     ]
+    cache = decide(chat, {}, policy, plan)
     return DryRunResponse(
         requested_model=chat.model,
         effective_tier=plan.effective_tier,
@@ -125,6 +129,9 @@ async def route_dry_run(body: DryRunRequest, request: Request) -> DryRunResponse
         ),
         chain=chain,
         policy_hash=plan.policy_hash,
+        cache_eligibility=DryRunCacheEligibility(
+            read=cache.read, write=cache.write, bypass_reason=cache.bypass_reason
+        ),
     )
 
 

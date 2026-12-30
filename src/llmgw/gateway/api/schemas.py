@@ -167,6 +167,12 @@ class DryRunHop(BaseModel):
     capability_ok: bool
 
 
+class DryRunCacheEligibility(BaseModel):
+    read: bool
+    write: bool
+    bypass_reason: str | None
+
+
 class DryRunResponse(BaseModel):
     requested_model: str
     effective_tier: str
@@ -174,6 +180,7 @@ class DryRunResponse(BaseModel):
     complexity: DryRunComplexity
     chain: list[DryRunHop]
     policy_hash: str
+    cache_eligibility: DryRunCacheEligibility
 
 
 class Usage(BaseModel):

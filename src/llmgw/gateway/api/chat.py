@@ -47,6 +47,7 @@ async def chat_completions(body: ChatCompletionRequest, request: Request) -> Res
             effective_budget_ms(_timeout_header_ms(request), tenant.policy.request_deadline_ms)
         ),
         upstream=build_upstream_request(body, tenant.policy.max_output_tokens_cap),
+        headers=request.headers,
     )
     if body.stream:
         return await pipeline.run_stream(ctx)

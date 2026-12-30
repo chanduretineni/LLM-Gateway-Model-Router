@@ -55,8 +55,15 @@ async def test_dry_run_returns_the_full_contract(gateway: Gateway) -> None:
         "complexity",
         "chain",
         "policy_hash",
+        "cache_eligibility",
     }
     assert out["requested_model"] == "auto"
+    # no temperature in the request => the exact cache is bypassed (OpenAI default is 1.0)
+    assert out["cache_eligibility"] == {
+        "read": False,
+        "write": False,
+        "bypass_reason": "temperature",
+    }
     complexity = out["complexity"]
     assert complexity["threshold"] == 20 and complexity["score"] >= 16  # refactor + trade-offs
     assert complexity["features"]["keywords"] == 24  # step by step + refactor + trade-offs

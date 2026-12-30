@@ -31,3 +31,22 @@ ROUTE_COMPLEXITY_SCORE = Histogram(
     buckets=tuple(range(10, 101, 10)),
     registry=REGISTRY,
 )
+CACHE_REQUESTS = Counter(
+    "gateway_cache_requests_total",
+    "Cache outcome per request (exact_hit | semantic_hit | miss | bypass).",
+    ["result"],
+    registry=REGISTRY,
+)
+CACHE_LOOKUP_SECONDS = Histogram(
+    "gateway_cache_lookup_seconds",
+    "Cache lookup latency by tier.",
+    ["tier"],
+    buckets=(0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25),
+    registry=REGISTRY,
+)
+CACHE_ERRORS = Counter(
+    "gateway_cache_errors_total",
+    "Cache backend errors/timeouts (the request degraded to a miss).",
+    ["tier"],
+    registry=REGISTRY,
+)

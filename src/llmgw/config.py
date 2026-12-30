@@ -68,6 +68,11 @@ class Settings(BaseSettings):
         default=10000,
         description="Bounded async queue size for telemetry events",
     )
+    cache_replay_delay_ms: int = Field(
+        default=0,
+        ge=0,
+        description="Delay between simulated SSE chunks when replaying a cache hit",
+    )
 
     # Mock Providers
     mock_a_url: str = Field(
